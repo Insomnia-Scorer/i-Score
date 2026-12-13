@@ -78,13 +78,16 @@ import {
   formatYen,
   getFeeCategoryMeta,
   getFeePaymentMethodMeta,
+  hasFeePayPayDestinationConfigured,
   parseFeeTargetKey,
+  sanitizeFeePayPayConfig,
   type FeeEventDetailItem,
   type FeePaymentMethod,
   type FeeRecordDetailItem,
   type FeeRecordStatus,
   type FeeTargetCandidate,
 } from "@/lib/liff/fee-ledger-schema";
+import { FeePayPayCard } from "@/components/liff/FeePayPayCard";
 import type { UpsertFeeEventFormPayload } from "@/components/liff/FeeLedgerModals";
 import { cn } from "@/lib/utils";
 
@@ -276,6 +279,16 @@ function LiffFeesContent() {
     canEditSchedule;
 
   const canReport = isDemo || isDemoMode || canMutate || canManageFees;
+
+  const recentPayPayConfig = useMemo(() => {
+    for (const ev of events) {
+      const cfg = sanitizeFeePayPayConfig(ev.paypayConfig);
+      if (hasFeePayPayDestinationConfigured(cfg)) {
+        return cfg;
+      }
+    }
+    return null;
+  }, [events]);
 
   const applyPayload = useCallback((data: FeesApiResponse) => {
     if (!data || data.success === false) {
@@ -784,6 +797,7 @@ function LiffFeesContent() {
                     dueDateLabel: formatDueDateJaLabel(payload.dueDate),
                     allowedMethods: payload.allowedMethods,
                     paymentGuide: payload.paymentGuide,
+                    paypayConfig: sanitizeFeePayPayConfig(payload.paypayConfig),
                     status: payload.status,
                   },
                   nextRecs,
@@ -837,6 +851,7 @@ function LiffFeesContent() {
             dueDateLabel: formatDueDateJaLabel(payload.dueDate),
             allowedMethods: payload.allowedMethods,
             paymentGuide: payload.paymentGuide,
+            paypayConfig: sanitizeFeePayPayConfig(payload.paypayConfig),
             status: payload.status,
             createdByUserId: "demo-user",
             createdByName: myDisplayName || "会計担当",
@@ -1211,6 +1226,14 @@ function LiffFeesContent() {
                       <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-100 text-[10.5px] font-black shrink-0">
                         {catMeta.icon} {catMeta.shortLabel}
                       </span>
+                      {event.allowedMethods.includes("paypay") &&
+                        hasFeePayPayDestinationConfigured(
+                          event.paypayConfig
+                        ) && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#FF0033] text-white text-[10px] font-black shrink-0">
+                            PayPay対応
+                          </span>
+                        )}
                       {event.status === "archived" ? (
                         <span className="px-2 py-0.5 rounded-full bg-slate-700 text-amber-200 text-[10px] font-black">
                           📦 アーカイブ済
@@ -1330,6 +1353,9 @@ function LiffFeesContent() {
                       </div>
                     </div>
 
+                    {/* 📱 PayPay送金案内カード（設定時のみ表示） */}
+                    <FeePayPayCard event={event} />
+
                     {/* 🏠 ご家庭・ご本人の1タップ「支払済」申告エリア */}
                     {event.myTargetRecords.length > 0 && (
                       <div className="rounded-xl border-2 border-teal-500/45 bg-teal-500/6 p-3 space-y-2.5">
@@ -1348,8 +1374,12 @@ function LiffFeesContent() {
                             const selectedMethod =
                               draftMethodByRecord[myRec.id] ||
                               myRec.paymentMethod ||
-                              event.allowedMethods[0] ||
-                              "cash";
+                              (event.allowedMethods.includes("paypay") &&
+                              hasFeePayPayDestinationConfigured(
+                                event.paypayConfig
+                              )
+                                ? "paypay"
+                                : event.allowedMethods[0] || "cash");
                             const memoValue =
                               draftNoteByRecord[myRec.id] ??
                               myRec.payerNote ??
@@ -1480,7 +1510,9 @@ function LiffFeesContent() {
                                             className={cn(
                                               "px-2.5 py-1 rounded-lg border text-[11px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer",
                                               active
-                                                ? "bg-[#0f172a] border-[#0f172a] text-white dark:bg-teal-600 dark:border-teal-600"
+                                                ? m.id === "paypay"
+                                                  ? "bg-[#FF0033] border-[#FF0033] text-white"
+                                                  : "bg-[#0f172a] border-[#0f172a] text-white dark:bg-teal-600 dark:border-teal-600"
                                                 : "bg-muted/50 border-border text-foreground hover:bg-muted"
                                             )}
                                           >
@@ -1867,8 +1899,10 @@ function LiffFeesContent() {
       {isCreateOrEditOpen && (
         <CreateOrEditFeeEventModal
           isOpen={isCreateOrEditOpen}
+          teamId={effectiveTeamId}
           editingEvent={editingEvent}
           candidates={candidates}
+          recentPayPayConfig={recentPayPayConfig}
           onClose={() => {
             setIsCreateOrEditOpen(false);
             setEditingEvent(null);

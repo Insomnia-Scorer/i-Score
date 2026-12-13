@@ -32,6 +32,8 @@ export const teamFeeEvents = sqliteTable(
       .default('["cash","paypay","bank_transfer"]'),
     // 振込先・PayPay送金先・集金袋提出先などの案内メモ
     paymentGuide: text("payment_guide"),
+    // JSON FeePayPayConfig: PayPay受取人表示名・ID・送金リンク・QR画像URL
+    paypayConfigJson: text("paypay_config_json"),
     // 'open' | 'closed' | 'archived'
     status: text("status").notNull().default("open"),
     createdByUserId: text("created_by_user_id"),

@@ -6,6 +6,8 @@ import {
   buildFeeEventLineShareText,
   buildFeeLedgerCsvContent,
   buildFeeTargetCandidates,
+  hasFeePayPayDestinationConfigured,
+  sanitizeFeePayPayConfig,
 } from "@/lib/liff/fee-ledger-schema";
 
 describe("fee-ledger-schema", () => {
@@ -239,5 +241,84 @@ describe("fee-ledger-schema", () => {
     const demo = buildDemoFeeLedgerBundle("2026-11-29");
     expect(demo.events.length).toBeGreaterThanOrEqual(2);
     expect(demo.candidates.length).toBeGreaterThanOrEqual(4);
+    const demoFee1 = demo.events.find((e) => e.id === "demo-fee-1");
+    expect(demoFee1).toBeDefined();
+    expect(hasFeePayPayDestinationConfigured(demoFee1?.paypayConfig)).toBe(
+      true
+    );
+    expect(demoFee1?.paypayConfig.paypayId).toBe("demo_team_treasurer");
+  });
+
+  it("sanitizes PayPay receiver config strictly and includes PayPay details in LINE share text only when enabled and configured", () => {
+    const cfg = sanitizeFeePayPayConfig({
+      paypayDisplayName: "  山田\u0000太郎（会計） ",
+      paypayId: " @taro_pay\u0007 ",
+      paypayLinkUrl:
+        "PayPayで送金してください https://qr.paypay.ne.jp/p2p01_abcXYZ?openExternalBrowser=1",
+      paypayQrImageUrl: "/api/images/fees/team-1/paypay-qr-123.png",
+    });
+
+    expect(cfg.paypayDisplayName).toBe("山田 太郎（会計）");
+    expect(cfg.paypayId).toBe("@taro_pay");
+    expect(cfg.paypayLinkUrl).toBe("https://qr.paypay.ne.jp/p2p01_abcXYZ");
+    expect(cfg.paypayQrImageUrl).toBe(
+      "/api/images/fees/team-1/paypay-qr-123.png"
+    );
+    expect(hasFeePayPayDestinationConfigured(cfg)).toBe(true);
+
+    // Rejects wrong folder / traversal / non-PayPay domain URLs
+    const unsafeCfg = sanitizeFeePayPayConfig({
+      paypayDisplayName: "名前のみ",
+      paypayId: "",
+      paypayLinkUrl: "https://example.com/phish",
+      paypayQrImageUrl: "/api/images/special-events/team-1/paypay-qr-1.png",
+    });
+    expect(unsafeCfg.paypayLinkUrl).toBe("");
+    expect(unsafeCfg.paypayQrImageUrl).toBe("");
+    expect(hasFeePayPayDestinationConfigured(unsafeCfg)).toBe(false);
+
+    const [evPayPayEnabled] = buildFeeEventDetailItemsFromRaw({
+      eventRows: [
+        {
+          id: "fev-pay",
+          teamId: "team-1",
+          title: "遠征費",
+          category: "expedition",
+          defaultAmount: 5000,
+          dueDate: "2026-12-20",
+          allowedMethodsJson: '["cash","paypay"]',
+          paymentGuide: "ご不明点はお問い合わせください",
+          paypayConfigJson: JSON.stringify(cfg),
+          status: "open",
+          createdByUserId: "u-admin",
+          createdByName: "会計",
+          createdAt: 1795700000,
+          updatedAt: 1795700000,
+        },
+      ],
+      recordRows: [],
+      candidates: [],
+      myTargetKeys: new Set(),
+      todayKey: "2026-12-01",
+    });
+
+    expect(evPayPayEnabled.paypayConfig).toEqual(cfg);
+    const announceText = buildFeeEventLineShareText(evPayPayEnabled, {
+      mode: "announce",
+      teamName: "サンプル球団",
+    });
+    expect(announceText).toContain("PayPay送金先（手数料0円）");
+    expect(announceText).toContain("山田 太郎（会計）");
+    expect(announceText).toContain("@taro_pay");
+    expect(announceText).toContain("https://qr.paypay.ne.jp/p2p01_abcXYZ");
+
+    const cashOnlyEvent = {
+      ...evPayPayEnabled,
+      allowedMethods: ["cash" as const],
+    };
+    const cashOnlyText = buildFeeEventLineShareText(cashOnlyEvent, {
+      mode: "announce",
+    });
+    expect(cashOnlyText).not.toContain("PayPay送金先");
   });
 });

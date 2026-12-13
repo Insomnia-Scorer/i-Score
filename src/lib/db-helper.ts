@@ -167,6 +167,9 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "payment_confirmed_at", ddl: "ALTER TABLE team_special_event_responses ADD COLUMN payment_confirmed_at integer" },
     { name: "payment_confirmed_by_name", ddl: "ALTER TABLE team_special_event_responses ADD COLUMN payment_confirmed_by_name text" },
   ],
+  team_fee_events: [
+    { name: "paypay_config_json", ddl: "ALTER TABLE team_fee_events ADD COLUMN paypay_config_json text" },
+  ],
   team_umpire_profiles: [
     { name: "member_category", ddl: "ALTER TABLE team_umpire_profiles ADD COLUMN member_category text" },
   ],
@@ -581,6 +584,7 @@ const REQUIRED_TABLES: Array<{ name: string; ddl: string }> = [
       due_date text,
       allowed_methods_json text NOT NULL DEFAULT '["cash","paypay","bank_transfer"]',
       payment_guide text,
+      paypay_config_json text,
       status text NOT NULL DEFAULT 'open',
       created_by_user_id text,
       created_by_name text,

@@ -1,17 +1,20 @@
 // filepath: src/components/liff/FeeLedgerModals.tsx
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { toast } from "sonner";
 import {
   AlertCircle,
   Check,
   Coins,
+  Info,
   Loader2,
   Lock,
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
   Users,
   X,
 } from "lucide-react";
@@ -20,19 +23,24 @@ import {
   type LiffSelectOption,
 } from "@/components/liff/LiffSelect";
 import {
+  DEFAULT_FEE_PAYPAY_CONFIG,
   FEE_CATEGORY_SELECT_OPTIONS,
   FEE_PAYMENT_METHODS,
   FEE_PAYMENT_METHOD_SELECT_OPTIONS,
   FEE_QUICK_TEMPLATES,
   formatYen,
+  hasFeePayPayDestinationConfigured,
   normalizeFeeCategory,
   normalizeFeeEventStatus,
   normalizeFeePaymentMethod,
   normalizeFeeRecordStatus,
   sanitizeFeeAmount,
+  sanitizeFeePayPayConfig,
+  validatePayPayLinkUrlInput,
   type FeeEventCategory,
   type FeeEventDetailItem,
   type FeeEventStatus,
+  type FeePayPayConfig,
   type FeePaymentMethod,
   type FeeRecordDetailItem,
   type FeeRecordStatus,
@@ -47,6 +55,7 @@ export interface UpsertFeeEventFormPayload {
   dueDate: string | null;
   allowedMethods: FeePaymentMethod[];
   paymentGuide: string;
+  paypayConfig: FeePayPayConfig;
   status: FeeEventStatus;
   targets: Array<{
     targetKey: string;
@@ -116,20 +125,26 @@ function computeDefaultDueDateIso(daysAhead = 14): string {
 // =========================================================
 export function CreateOrEditFeeEventModal(props: {
   isOpen: boolean;
+  teamId?: string;
   editingEvent: FeeEventDetailItem | null;
   candidates: readonly FeeTargetCandidate[];
+  recentPayPayConfig?: FeePayPayConfig | null;
   onClose: () => void;
   onSubmit: (payload: UpsertFeeEventFormPayload) => Promise<void>;
   onDelete?: (feeEventId: string) => Promise<void>;
 }) {
   const {
     isOpen,
+    teamId,
     editingEvent,
     candidates,
+    recentPayPayConfig = null,
     onClose,
     onSubmit,
     onDelete,
   } = props;
+
+  const effectiveTeamId = (teamId || "demo-team").trim() || "demo-team";
 
   const [mounted, setMounted] = useState(false);
   const [title, setTitle] = useState("");
@@ -142,6 +157,9 @@ export function CreateOrEditFeeEventModal(props: {
     "bank_transfer",
   ]);
   const [paymentGuide, setPaymentGuide] = useState("");
+  const [paypayConfig, setPaypayConfig] = useState<FeePayPayConfig>(() => ({
+    ...DEFAULT_FEE_PAYPAY_CONFIG,
+  }));
   const [status, setStatus] = useState<FeeEventStatus>("open");
 
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -151,14 +169,145 @@ export function CreateOrEditFeeEventModal(props: {
   const [targetTab, setTargetTab] = useState<"player" | "member">("player");
   const [searchQuery, setSearchQuery] = useState("");
 
+  const [uploadingQr, setUploadingQr] = useState(false);
+  const [qrUploadError, setQrUploadError] = useState<string | null>(null);
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionUploadedQrUrlsRef = useRef<Set<string>>(new Set());
+  const savedSuccessfullyRef = useRef<boolean>(false);
+
   const [isSaving, setIsSaving] = useState(false);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const cleanupUnsavedQrUrls = (urls: readonly string[]) => {
+    if (effectiveTeamId === "demo-team") return;
+    const expectedPrefix = `/api/images/fees/${effectiveTeamId}/`;
+    const initialSavedQr =
+      sanitizeFeePayPayConfig(editingEvent?.paypayConfig).paypayQrImageUrl || "";
+    const targets = urls.filter(
+      (u) => u && u !== initialSavedQr && u.startsWith(expectedPrefix)
+    );
+    for (const url of targets) {
+      void fetch("/api/liff/fees/upload-qr", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ teamId: effectiveTeamId, url }),
+        keepalive: true,
+      }).catch(() => {
+        // ignore best-effort cleanup failure
+      });
+    }
+  };
+
+  const handleRequestClose = () => {
+    const tempUrls = Array.from(sessionUploadedQrUrlsRef.current);
+    sessionUploadedQrUrlsRef.current.clear();
+    cleanupUnsavedQrUrls(tempUrls);
+    onClose();
+  };
+
+  const handleUploadQrFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    if (file.size > 5 * 1024 * 1024) {
+      const msg = "QRコード画像は5MB以下のファイルを選択してください";
+      setQrUploadError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setUploadingQr(true);
+    setQrUploadError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("teamId", effectiveTeamId);
+      const res = await fetch("/api/liff/fees/upload-qr", {
+        method: "POST",
+        body: formData,
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        url?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.success || !data.url) {
+        throw new Error(
+          data.error || "QRコード画像のアップロードに失敗しました"
+        );
+      }
+
+      const prevUrl = paypayConfig.paypayQrImageUrl;
+      if (
+        prevUrl &&
+        prevUrl !== data.url &&
+        sessionUploadedQrUrlsRef.current.has(prevUrl)
+      ) {
+        sessionUploadedQrUrlsRef.current.delete(prevUrl);
+        cleanupUnsavedQrUrls([prevUrl]);
+      }
+
+      const initialSavedQr =
+        sanitizeFeePayPayConfig(editingEvent?.paypayConfig).paypayQrImageUrl ||
+        "";
+      if (data.url !== initialSavedQr && data.url !== "/liff-logo.png") {
+        sessionUploadedQrUrlsRef.current.add(data.url);
+      }
+      setPaypayConfig((prev) => ({
+        ...prev,
+        paypayQrImageUrl: data.url!,
+      }));
+      toast.success("PayPay QRコード画像をアップロードしました");
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "QRコード画像のアップロードに失敗しました";
+      setQrUploadError(msg);
+      toast.error(msg);
+    } finally {
+      setUploadingQr(false);
+    }
+  };
+
+  const handleRemoveQrImage = () => {
+    const currentUrl = paypayConfig.paypayQrImageUrl;
+    if (currentUrl && sessionUploadedQrUrlsRef.current.has(currentUrl)) {
+      sessionUploadedQrUrlsRef.current.delete(currentUrl);
+      cleanupUnsavedQrUrls([currentUrl]);
+    }
+    setPaypayConfig((prev) => ({
+      ...prev,
+      paypayQrImageUrl: "",
+    }));
+  };
+
   useEffect(() => {
     setMounted(true);
-  }, []);
+    return () => {
+      if (!savedSuccessfullyRef.current && sessionUploadedQrUrlsRef.current.size > 0) {
+        const tempUrls = Array.from(sessionUploadedQrUrlsRef.current);
+        sessionUploadedQrUrlsRef.current.clear();
+        const expectedPrefix = `/api/images/fees/${effectiveTeamId}/`;
+        if (effectiveTeamId !== "demo-team") {
+          for (const url of tempUrls) {
+            if (!url || !url.startsWith(expectedPrefix)) continue;
+            void fetch("/api/liff/fees/upload-qr", {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ teamId: effectiveTeamId, url }),
+              keepalive: true,
+            }).catch(() => {});
+          }
+        }
+      }
+    };
+  }, [effectiveTeamId]);
 
   const mergedCandidates = useMemo(() => {
     if (!editingEvent) return candidates;
@@ -196,6 +345,10 @@ export function CreateOrEditFeeEventModal(props: {
 
   useEffect(() => {
     if (!isOpen) return;
+    sessionUploadedQrUrlsRef.current.clear();
+    savedSuccessfullyRef.current = false;
+    setUploadingQr(false);
+    setQrUploadError(null);
     setErrorMessage(null);
     setIsConfirmingDelete(false);
     setSearchQuery("");
@@ -211,6 +364,7 @@ export function CreateOrEditFeeEventModal(props: {
           : ["cash", "paypay"]
       );
       setPaymentGuide(editingEvent.paymentGuide || "");
+      setPaypayConfig(sanitizeFeePayPayConfig(editingEvent.paypayConfig));
       setStatus(editingEvent.status);
 
       const keys = editingEvent.records.map((r) => r.targetKey);
@@ -239,6 +393,7 @@ export function CreateOrEditFeeEventModal(props: {
       setDueDate(computeDefaultDueDateIso(14));
       setAllowedMethods(["cash", "paypay", "bank_transfer"]);
       setPaymentGuide("");
+      setPaypayConfig({ ...DEFAULT_FEE_PAYPAY_CONFIG });
       setStatus("open");
       setCustomAmountsMap({});
 
@@ -350,6 +505,20 @@ export function CreateOrEditFeeEventModal(props: {
       setErrorMessage("集金対象のメンバーを1名以上選択してください");
       return;
     }
+
+    let normalizedPayPayConfig = sanitizeFeePayPayConfig(paypayConfig);
+    if (allowedMethods.includes("paypay") && paypayConfig.paypayLinkUrl.trim()) {
+      const linkCheck = validatePayPayLinkUrlInput(paypayConfig.paypayLinkUrl);
+      if (!linkCheck.ok) {
+        setErrorMessage(linkCheck.error);
+        return;
+      }
+      normalizedPayPayConfig = sanitizeFeePayPayConfig({
+        ...paypayConfig,
+        paypayLinkUrl: linkCheck.url,
+      });
+    }
+
     try {
       setIsSaving(true);
       setErrorMessage(null);
@@ -369,9 +538,20 @@ export function CreateOrEditFeeEventModal(props: {
         dueDate: /^\d{4}-\d{2}-\d{2}$/.test(dueDate) ? dueDate : null,
         allowedMethods,
         paymentGuide: paymentGuide.trim(),
+        paypayConfig: normalizedPayPayConfig,
         status,
         targets,
       });
+
+      savedSuccessfullyRef.current = true;
+      const keepQr = normalizedPayPayConfig.paypayQrImageUrl;
+      const leftover = Array.from(sessionUploadedQrUrlsRef.current).filter(
+        (u) => u && u !== keepQr
+      );
+      sessionUploadedQrUrlsRef.current.clear();
+      if (leftover.length > 0) {
+        cleanupUnsavedQrUrls(leftover);
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "集金イベントの保存に失敗しました"
@@ -386,6 +566,8 @@ export function CreateOrEditFeeEventModal(props: {
     try {
       setIsDeleting(true);
       await onDelete(editingEvent.id);
+      savedSuccessfullyRef.current = true;
+      sessionUploadedQrUrlsRef.current.clear();
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "削除に失敗しました");
     } finally {
@@ -396,7 +578,7 @@ export function CreateOrEditFeeEventModal(props: {
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="w-full sm:max-w-lg max-h-[90dvh] rounded-t-2xl sm:rounded-2xl border border-border bg-card shadow-xl overflow-hidden flex flex-col animate-in slide-in-from-bottom-4 duration-200"
@@ -420,7 +602,7 @@ export function CreateOrEditFeeEventModal(props: {
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
             aria-label="閉じる"
           >
@@ -603,7 +785,9 @@ export function CreateOrEditFeeEventModal(props: {
                     className={cn(
                       "px-2.5 py-1.5 rounded-xl border text-[11px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer",
                       active
-                        ? "bg-teal-600 border-teal-600 text-white"
+                        ? m.id === "paypay"
+                          ? "bg-[#FF0033] border-[#FF0033] text-white"
+                          : "bg-teal-600 border-teal-600 text-white"
                         : "bg-card border-border text-muted-foreground hover:bg-muted"
                     )}
                   >
@@ -613,6 +797,186 @@ export function CreateOrEditFeeEventModal(props: {
                 );
               })}
             </div>
+
+            {allowedMethods.includes("paypay") && (
+              <div className="rounded-xl border border-[#FF0033]/30 bg-[#FF0033]/[0.04] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-black text-foreground flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-[#FF0033] text-white text-[10px] font-black">
+                      PayPay
+                    </span>
+                    受取先アカウント設定
+                  </span>
+                  {recentPayPayConfig &&
+                    hasFeePayPayDestinationConfigured(recentPayPayConfig) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPaypayConfig({
+                            paypayDisplayName:
+                              recentPayPayConfig.paypayDisplayName,
+                            paypayId: recentPayPayConfig.paypayId,
+                            paypayLinkUrl: recentPayPayConfig.paypayLinkUrl,
+                            paypayQrImageUrl:
+                              recentPayPayConfig.paypayQrImageUrl,
+                          });
+                          toast.success("前回のPayPay設定を反映しました");
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-muted text-[10.5px] font-black text-primary cursor-pointer"
+                      >
+                        📋 前回のPayPay設定を反映
+                      </button>
+                    )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[10.5px] font-black text-foreground block">
+                      受取人表示名
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={paypayConfig.paypayDisplayName}
+                      onChange={(e) =>
+                        setPaypayConfig((prev) => ({
+                          ...prev,
+                          paypayDisplayName: e.target.value,
+                        }))
+                      }
+                      placeholder="例: 山田 太郎（会計）"
+                      className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10.5px] font-black text-foreground block">
+                      PayPay ID（推奨）
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={paypayConfig.paypayId}
+                      onChange={(e) =>
+                        setPaypayConfig((prev) => ({
+                          ...prev,
+                          paypayId: e.target.value,
+                        }))
+                      }
+                      placeholder="例: taro_yamada_123"
+                      className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10.5px] font-black text-foreground block">
+                    PayPay 送金・マイコードURL（https://qr.paypay.ne.jp/... 等）
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={600}
+                    value={paypayConfig.paypayLinkUrl}
+                    onChange={(e) =>
+                      setPaypayConfig((prev) => ({
+                        ...prev,
+                        paypayLinkUrl: e.target.value,
+                      }))
+                    }
+                    placeholder="PayPayアプリで発行した共有リンクをそのまま貼り付け"
+                    className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                  />
+                  {(() => {
+                    if (!paypayConfig.paypayLinkUrl.trim()) return null;
+                    const linkCheck = validatePayPayLinkUrlInput(
+                      paypayConfig.paypayLinkUrl
+                    );
+                    if (!linkCheck.ok) {
+                      return (
+                        <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400">
+                          ⚠️ {linkCheck.error}
+                        </p>
+                      );
+                    }
+                    return (
+                      <p className="text-[10.5px] font-bold text-emerald-700 dark:text-emerald-400">
+                        ✓ 有効なPayPayリンク（{linkCheck.url}）
+                      </p>
+                    );
+                  })()}
+                </div>
+
+                {/* QRコード画像アップロード */}
+                <div className="space-y-1.5">
+                  <label className="text-[10.5px] font-black text-foreground block">
+                    PayPay QRコード画像（任意・マイコードのスクショ等）
+                  </label>
+                  <input
+                    ref={qrFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onChange={(e) => void handleUploadQrFile(e)}
+                    className="hidden"
+                  />
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={uploadingQr}
+                      onClick={() => qrFileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-black text-foreground inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      {uploadingQr ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {paypayConfig.paypayQrImageUrl
+                          ? "QR画像を変更"
+                          : "QR画像をアップロード"}
+                      </span>
+                    </button>
+
+                    {paypayConfig.paypayQrImageUrl && (
+                      <div className="flex items-center gap-2 rounded-lg border border-border bg-card p-1.5">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={paypayConfig.paypayQrImageUrl}
+                          alt="PayPay QRコードプレビュー"
+                          className="w-14 h-14 object-contain rounded bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleRemoveQrImage}
+                          className="px-2 py-1 rounded-md text-[10.5px] font-black text-red-600 hover:bg-red-500/10 cursor-pointer"
+                        >
+                          削除
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {qrUploadError && (
+                    <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400">
+                      ⚠️ {qrUploadError}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-start gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-[10.5px] text-muted-foreground leading-relaxed">
+                  <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p>
+                      PayPayアプリ下部<strong>「送る」➔「マイコード」</strong>のリンクまたはQR画像をご登録ください（ホーム画面の店舗支払い用QRコードは使用できません）。
+                    </p>
+                    <p>
+                      ※ <strong>ご自身のPayPayアカウントでリンク・QRを開くと、PayPay仕様上「支払いに使えないQRコードです」と表示されます</strong>（動作テストはご家族や他メンバーの別アカウントから行ってください）。
+                    </p>
+                    <p>
+                      ※ チーム内実費精算（個人間送金・手数料0円）向け機能です。受取側は本人確認（eKYC）が必要で、リンク／QRは一定期間で期限切れになる場合があるため PayPay ID の併用登録をおすすめします。
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <textarea
               value={paymentGuide}
@@ -869,7 +1233,7 @@ export function CreateOrEditFeeEventModal(props: {
         <div className="px-4 pt-3 pb-[max(env(safe-area-inset-bottom),20px)] sm:pb-3.5 border-t border-border bg-card flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="h-11 px-4 rounded-xl border border-border bg-muted/50 hover:bg-muted text-xs font-black text-foreground cursor-pointer"
           >
             キャンセル

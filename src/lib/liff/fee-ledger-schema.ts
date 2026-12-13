@@ -8,7 +8,103 @@ import {
   type PlayerConditionPeriod,
 } from "@/lib/liff/player-condition";
 import { DEFAULT_ROLE_LABELS, type Role } from "@/lib/roles";
+import {
+  buildPayPayTransferMemoSuggestion,
+  sanitizePayPayId,
+  sanitizePayPayLinkUrl,
+  validatePayPayLinkUrlInput,
+} from "@/lib/liff/special-events-schema";
 import type { LiffSelectOption } from "@/components/liff/LiffSelect";
+
+export {
+  buildPayPayTransferMemoSuggestion,
+  sanitizePayPayId,
+  sanitizePayPayLinkUrl,
+  validatePayPayLinkUrlInput,
+};
+
+export interface FeePayPayConfig {
+  paypayDisplayName: string;
+  paypayId: string;
+  paypayLinkUrl: string;
+  paypayQrImageUrl: string;
+}
+
+export const DEFAULT_FEE_PAYPAY_CONFIG: FeePayPayConfig = {
+  paypayDisplayName: "",
+  paypayId: "",
+  paypayLinkUrl: "",
+  paypayQrImageUrl: "",
+};
+
+const SAFE_FEE_QR_IMAGE_RE =
+  /^\/api\/images\/fees\/[a-zA-Z0-9_-]{1,80}\/[a-zA-Z0-9._-]{1,180}$/;
+
+function sanitizeFeePayPayQrImageUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 300 ||
+    /[\u0000-\u001F\u007F\\]/.test(trimmed) ||
+    trimmed.includes("..")
+  ) {
+    return "";
+  }
+  if (trimmed === "/liff-logo.png") {
+    return trimmed;
+  }
+  if (SAFE_FEE_QR_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return "";
+}
+
+export function sanitizeFeePayPayConfig(raw: unknown): FeePayPayConfig {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        obj = null;
+      }
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  if (!obj) {
+    return { ...DEFAULT_FEE_PAYPAY_CONFIG };
+  }
+
+  const paypayDisplayName =
+    typeof obj.paypayDisplayName === "string"
+      ? obj.paypayDisplayName.replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, 60)
+      : "";
+
+  return {
+    paypayDisplayName,
+    paypayId: sanitizePayPayId(obj.paypayId),
+    paypayLinkUrl: sanitizePayPayLinkUrl(obj.paypayLinkUrl),
+    paypayQrImageUrl: sanitizeFeePayPayQrImageUrl(obj.paypayQrImageUrl),
+  };
+}
+
+export function hasFeePayPayDestinationConfigured(
+  cfg?: FeePayPayConfig | null
+): boolean {
+  return Boolean(
+    cfg &&
+      (cfg.paypayId.trim() ||
+        cfg.paypayLinkUrl.trim() ||
+        cfg.paypayQrImageUrl.trim())
+  );
+}
 
 export type FeeEventCategory =
   | "club_dues"
@@ -429,6 +525,7 @@ export interface FeeEventDetailItem {
   dueDateLabel: string;
   allowedMethods: FeePaymentMethod[];
   paymentGuide: string;
+  paypayConfig: FeePayPayConfig;
   status: FeeEventStatus;
   createdByUserId: string | null;
   createdByName: string | null;
@@ -447,6 +544,7 @@ export interface RawFeeEventDbRow {
   dueDate: string | null;
   allowedMethodsJson: string | null;
   paymentGuide: string | null;
+  paypayConfigJson?: string | null;
   status: string;
   createdByUserId: string | null;
   createdByName: string | null;
@@ -893,6 +991,7 @@ export function buildFeeEventDetailItemsFromRaw(params: {
       dueDateLabel: formatDueDateJaLabel(dueDate),
       allowedMethods,
       paymentGuide: (ev.paymentGuide || "").trim(),
+      paypayConfig: sanitizeFeePayPayConfig(ev.paypayConfigJson),
       status,
       createdByUserId: ev.createdByUserId || null,
       createdByName: ev.createdByName || null,
@@ -984,6 +1083,31 @@ export function buildFeeEventLineShareText(
     if (event.paymentGuide) {
       lines.push("");
       lines.push(event.paymentGuide);
+    }
+  }
+
+  const paypayCfg = sanitizeFeePayPayConfig(event.paypayConfig);
+  if (
+    event.allowedMethods.includes("paypay") &&
+    hasFeePayPayDestinationConfigured(paypayCfg)
+  ) {
+    lines.push("");
+    lines.push("📱 PayPay送金先（手数料0円）");
+    if (paypayCfg.paypayDisplayName) {
+      lines.push(`・受取人：${paypayCfg.paypayDisplayName}`);
+    }
+    if (paypayCfg.paypayId) {
+      lines.push(`・PayPay ID：${paypayCfg.paypayId}`);
+    }
+    if (paypayCfg.paypayLinkUrl) {
+      lines.push(`・送金リンク：${paypayCfg.paypayLinkUrl}`);
+    }
+    if (
+      paypayCfg.paypayQrImageUrl &&
+      !paypayCfg.paypayId &&
+      !paypayCfg.paypayLinkUrl
+    ) {
+      lines.push("・QRコード：アプリ内「集金・会費台帳」に表示");
     }
   }
 
@@ -1126,6 +1250,12 @@ export function buildDemoFeeLedgerBundle(todayKey = "2026-11-29"): {
       allowedMethodsJson: '["cash","paypay","bank_transfer"]',
       paymentGuide:
         "週末の練習時に集金袋でお渡しいただくか、会計担当へPayPay送金後に「支払済を申告」をタップしてください。",
+      paypayConfigJson: JSON.stringify({
+        paypayDisplayName: "山田 太郎（チーム会計）",
+        paypayId: "demo_team_treasurer",
+        paypayLinkUrl: "https://qr.paypay.ne.jp/p2p01_demoExampleLink",
+        paypayQrImageUrl: "",
+      }),
       status: "open",
       createdByUserId: "demo-u-treasurer",
       createdByName: "会計担当",

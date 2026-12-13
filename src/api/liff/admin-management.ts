@@ -1250,6 +1250,7 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
       squadPhotos,
       squadMatches,
       squadSpecialEvents,
+      squadFeeEvents,
     ] = await Promise.all([
       db
         .select({
@@ -1306,6 +1307,12 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
         .where(eq(teamSpecialEvents.teamId, squadId))
         .all()
         .catch(() => []),
+      db
+        .select({ paypayConfigJson: teamFeeEvents.paypayConfigJson })
+        .from(teamFeeEvents)
+        .where(eq(teamFeeEvents.teamId, squadId))
+        .all()
+        .catch(() => []),
     ]);
 
     const snapshotUrls: Array<string | null | undefined> = [];
@@ -1347,6 +1354,17 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
       if (!se.paymentConfigJson) continue;
       try {
         const parsed = JSON.parse(se.paymentConfigJson) as { paypayQrImageUrl?: unknown };
+        if (typeof parsed?.paypayQrImageUrl === "string" && parsed.paypayQrImageUrl.trim()) {
+          r2Urls.push(parsed.paypayQrImageUrl.trim());
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+    for (const fe of squadFeeEvents) {
+      if (!fe.paypayConfigJson) continue;
+      try {
+        const parsed = JSON.parse(fe.paypayConfigJson) as { paypayQrImageUrl?: unknown };
         if (typeof parsed?.paypayQrImageUrl === "string" && parsed.paypayQrImageUrl.trim()) {
           r2Urls.push(parsed.paypayQrImageUrl.trim());
         }

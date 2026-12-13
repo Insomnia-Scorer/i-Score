@@ -22,6 +22,7 @@ const ALLOWED_SERVE_FOLDERS = new Set([
   "notices",
   "scorebooks",
   "special-events",
+  "fees",
 ]);
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9._-]{1,180}$/;
 

@@ -15,6 +15,7 @@ import {
   buildFeeEventDetailItemsFromRaw,
   buildFeeTargetCandidates,
   buildFeeTargetKey,
+  hasFeePayPayDestinationConfigured,
   normalizeAllowedPaymentMethods,
   normalizeFeeCategory,
   normalizeFeeEventStatus,
@@ -22,12 +23,16 @@ import {
   normalizeFeeRecordStatus,
   parseFeeTargetKey,
   sanitizeFeeAmount,
+  sanitizeFeePayPayConfig,
   sanitizeOptionalIsoDate,
+  validatePayPayLinkUrlInput,
+  type FeePayPayConfig,
   type FeeRosterPlayerInput,
   type FeeTargetCandidate,
 } from "@/lib/liff/fee-ledger-schema";
 import type { PlayerConditionPeriod } from "@/lib/liff/player-condition";
 import { ensureAllSchemasOnce } from "@/lib/db-helper";
+import { deleteR2UrlsSafely, validateScopedImageAssetUrl } from "@/lib/r2-cleanup";
 import {
   isDemoEntityId,
   isDemoTeamId,
@@ -37,6 +42,107 @@ import {
 import type { WorkerEnv } from "@/types/api";
 
 const liffFeesRouter = new Hono<{ Bindings: WorkerEnv }>();
+const SAFE_TEAM_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+const UPLOAD_QR_MAX_BYTES = 5 * 1024 * 1024;
+const ALLOWED_QR_MIME_MAP: Record<string, { ext: string; mime: string }> = {
+  "image/png": { ext: "png", mime: "image/png" },
+  "image/jpeg": { ext: "jpg", mime: "image/jpeg" },
+  "image/jpg": { ext: "jpg", mime: "image/jpeg" },
+  "image/webp": { ext: "webp", mime: "image/webp" },
+  "image/gif": { ext: "gif", mime: "image/gif" },
+};
+const ALLOWED_QR_EXT_MAP: Record<string, { ext: string; mime: string }> = {
+  png: { ext: "png", mime: "image/png" },
+  jpg: { ext: "jpg", mime: "image/jpeg" },
+  jpeg: { ext: "jpg", mime: "image/jpeg" },
+  webp: { ext: "webp", mime: "image/webp" },
+  gif: { ext: "gif", mime: "image/gif" },
+};
+
+async function cleanupUnreferencedFeeQrUrls(
+  db: ReturnType<typeof drizzle>,
+  bucket: R2Bucket | null | undefined,
+  teamId: string,
+  candidateUrls: ReadonlyArray<string | null | undefined>
+): Promise<void> {
+  if (!bucket || !teamId) return;
+  const expectedPrefix = `/api/images/fees/${teamId}/`;
+  const cleanCandidates = candidateUrls
+    .map((u) => (typeof u === "string" ? u.trim() : ""))
+    .filter((u) => Boolean(u && u.startsWith(expectedPrefix)));
+  if (cleanCandidates.length === 0) return;
+
+  const remainingRows = await db
+    .select({ paypayConfigJson: teamFeeEvents.paypayConfigJson })
+    .from(teamFeeEvents)
+    .where(eq(teamFeeEvents.teamId, teamId))
+    .all()
+    .catch(() => []);
+
+  const stillReferenced = new Set<string>();
+  for (const row of remainingRows) {
+    if (!row.paypayConfigJson) continue;
+    const cfg = sanitizeFeePayPayConfig(row.paypayConfigJson);
+    if (cfg.paypayQrImageUrl) {
+      stillReferenced.add(cfg.paypayQrImageUrl);
+    }
+  }
+
+  const unreferenced = cleanCandidates.filter((u) => !stillReferenced.has(u));
+  if (unreferenced.length === 0) return;
+
+  await deleteR2UrlsSafely(bucket, unreferenced, {
+    allowedKeyPrefixes: [`fees/${teamId}/`],
+  });
+}
+
+function validateAndSanitizeFeePayPayConfigInput(
+  rawPayPayConfig: unknown,
+  teamId: string
+):
+  | { ok: true; paypayConfig: FeePayPayConfig }
+  | { ok: false; error: string } {
+  if (
+    rawPayPayConfig &&
+    typeof rawPayPayConfig === "object" &&
+    !Array.isArray(rawPayPayConfig)
+  ) {
+    const rec = rawPayPayConfig as Record<string, unknown>;
+    const linkCheck = validatePayPayLinkUrlInput(rec.paypayLinkUrl);
+    if (!linkCheck.ok) {
+      return { ok: false, error: linkCheck.error };
+    }
+    const rawQr =
+      typeof rec.paypayQrImageUrl === "string"
+        ? rec.paypayQrImageUrl.trim()
+        : "";
+    if (rawQr && rawQr !== "/liff-logo.png") {
+      const expectedPrefix = `/api/images/fees/${teamId}/`;
+      const assetCheck = validateScopedImageAssetUrl(rawQr, {
+        allowedR2KeyPrefixes: [`fees/${teamId}/`],
+      });
+      if (!assetCheck.ok || !rawQr.startsWith(expectedPrefix)) {
+        return {
+          ok: false,
+          error: assetCheck.ok
+            ? "PayPay QRコード画像はアップロードされた正規画像のみ指定できます"
+            : assetCheck.error,
+        };
+      }
+    }
+    return {
+      ok: true,
+      paypayConfig: sanitizeFeePayPayConfig({
+        ...rec,
+        paypayLinkUrl: linkCheck.url,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    paypayConfig: sanitizeFeePayPayConfig(rawPayPayConfig),
+  };
+}
 
 function getTodayJstDateKey(): string {
   const parts = new Intl.DateTimeFormat("ja-JP", {
@@ -413,6 +519,167 @@ liffFeesRouter.get("/", async (c) => {
 });
 
 // =========================================================
+// POST /api/liff/fees/upload-qr — PayPay QRコード画像のR2アップロード
+// =========================================================
+liffFeesRouter.post("/upload-qr", async (c) => {
+  try {
+    const formData = await c.req.formData();
+    const file = formData.get("file");
+    const teamId = String(formData.get("teamId") || "").trim();
+
+    if (!teamId || !SAFE_TEAM_ID_RE.test(teamId)) {
+      return c.json(
+        { success: false, error: "有効なチームIDが指定されていません" },
+        400
+      );
+    }
+
+    if (isDemoTeamId(teamId)) {
+      return c.json({
+        success: true,
+        isDemo: true,
+        url: "/liff-logo.png",
+      });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const access = await resolveCallerTeamAccess(c);
+    if (!access.isAuthenticated || !canManageTeamFees(access, teamId)) {
+      return c.json(
+        { success: false, error: "PayPay QRコードのアップロード権限がありません" },
+        403
+      );
+    }
+
+    if (!(file instanceof File) || file.size <= 0) {
+      return c.json(
+        {
+          success: false,
+          error: "アップロードするQRコード画像ファイルを選択してください",
+        },
+        400
+      );
+    }
+
+    if (file.size > UPLOAD_QR_MAX_BYTES) {
+      return c.json(
+        {
+          success: false,
+          error: "QRコード画像は5MB以下のファイルを選択してください",
+        },
+        400
+      );
+    }
+
+    const normalizedMime = (file.type || "").trim().toLowerCase();
+    const fileExt =
+      (file.name || "").split(".").pop()?.trim().toLowerCase() || "";
+    const resolvedType =
+      ALLOWED_QR_MIME_MAP[normalizedMime] ||
+      ALLOWED_QR_EXT_MAP[fileExt] ||
+      null;
+    if (!resolvedType) {
+      return c.json(
+        {
+          success: false,
+          error: "PNG / JPEG / WebP / GIF形式の画像を選択してください",
+        },
+        400
+      );
+    }
+
+    if (!c.env.BUCKET) {
+      return c.json(
+        { success: false, error: "画像ストレージが設定されていません" },
+        500
+      );
+    }
+
+    const r2Key = `fees/${teamId}/paypay-qr-${Date.now()}-${crypto
+      .randomUUID()
+      .slice(0, 8)}.${resolvedType.ext}`;
+    const arrayBuffer = await file.arrayBuffer();
+    await c.env.BUCKET.put(r2Key, arrayBuffer, {
+      httpMetadata: { contentType: resolvedType.mime },
+    });
+
+    return c.json({
+      success: true,
+      url: `/api/images/${r2Key}`,
+    });
+  } catch (err: unknown) {
+    console.error("[POST /api/liff/fees/upload-qr Error]:", err);
+    return c.json(
+      {
+        success: false,
+        error: "PayPay QRコード画像のアップロードに失敗しました",
+      },
+      500
+    );
+  }
+});
+
+// =========================================================
+// DELETE /api/liff/fees/upload-qr — 未保存・差し替え済みのPayPay QR画像をR2から安全削除
+// =========================================================
+liffFeesRouter.delete("/upload-qr", async (c) => {
+  try {
+    const body = (await c.req.json()) as { teamId?: string; url?: string };
+    const teamId = (body.teamId || "").trim();
+    const url = (body.url || "").trim();
+
+    if (!teamId || !SAFE_TEAM_ID_RE.test(teamId) || !url) {
+      return c.json(
+        {
+          success: false,
+          error: "削除対象のチームIDまたは画像URLが指定されていません",
+        },
+        400
+      );
+    }
+
+    if (isDemoTeamId(teamId) || url === "/liff-logo.png") {
+      return c.json({ success: true, isDemo: true });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const access = await resolveCallerTeamAccess(c);
+    if (!access.isAuthenticated || !canManageTeamFees(access, teamId)) {
+      return c.json(
+        { success: false, error: "PayPay QRコードの削除権限がありません" },
+        403
+      );
+    }
+
+    const assetCheck = validateScopedImageAssetUrl(url, {
+      allowedR2KeyPrefixes: [`fees/${teamId}/`],
+    });
+    if (!assetCheck.ok || !url.startsWith(`/api/images/fees/${teamId}/`)) {
+      return c.json(
+        {
+          success: false,
+          error: assetCheck.ok
+            ? "PayPay QRコード画像のパスが不正です"
+            : assetCheck.error,
+        },
+        400
+      );
+    }
+
+    const db = drizzle(c.env.DB);
+    await cleanupUnreferencedFeeQrUrls(db, c.env.BUCKET, teamId, [url]);
+
+    return c.json({ success: true });
+  } catch (err: unknown) {
+    console.error("[DELETE /api/liff/fees/upload-qr Error]:", err);
+    return c.json(
+      { success: false, error: "PayPay QRコード画像の削除に失敗しました" },
+      500
+    );
+  }
+});
+
+// =========================================================
 // POST /api/liff/fees
 // 集金イベント新規作成（管理者・会計担当・予定編集権限）
 // =========================================================
@@ -426,6 +693,7 @@ liffFeesRouter.post("/", async (c) => {
       dueDate?: unknown;
       allowedMethods?: unknown;
       paymentGuide?: unknown;
+      paypayConfig?: unknown;
       targets?: unknown;
       authorName?: unknown;
     };
@@ -458,6 +726,19 @@ liffFeesRouter.post("/", async (c) => {
         403
       );
     }
+
+    const paypayCheck = validateAndSanitizeFeePayPayConfigInput(
+      body.paypayConfig,
+      teamId
+    );
+    if (!paypayCheck.ok) {
+      return c.json({ success: false, error: paypayCheck.error }, 400);
+    }
+    const paypayConfigJson =
+      hasFeePayPayDestinationConfigured(paypayCheck.paypayConfig) ||
+      paypayCheck.paypayConfig.paypayDisplayName
+        ? JSON.stringify(paypayCheck.paypayConfig)
+        : null;
 
     const todayKey = getTodayJstDateKey();
     const roster = await loadTeamFeeCandidates({
@@ -507,6 +788,7 @@ liffFeesRouter.post("/", async (c) => {
       dueDate,
       allowedMethodsJson: JSON.stringify(allowedMethods),
       paymentGuide: paymentGuide || null,
+      paypayConfigJson,
       status: "open",
       createdByUserId: access.primaryUserId || null,
       createdByName: authorName.slice(0, 60),
@@ -570,6 +852,7 @@ liffFeesRouter.put("/:id", async (c) => {
       dueDate?: unknown;
       allowedMethods?: unknown;
       paymentGuide?: unknown;
+      paypayConfig?: unknown;
       status?: unknown;
       targets?: unknown;
     };
@@ -616,6 +899,27 @@ liffFeesRouter.put("/:id", async (c) => {
         { success: false, error: "集金項目名を入力してください" },
         400
       );
+    }
+
+    const prevPayPayConfig = sanitizeFeePayPayConfig(existing.paypayConfigJson);
+    const prevQrUrl = prevPayPayConfig.paypayQrImageUrl;
+    let nextPayPayConfigJson = existing.paypayConfigJson ?? null;
+    let nextQrUrl = prevQrUrl;
+
+    if (body.paypayConfig !== undefined) {
+      const paypayCheck = validateAndSanitizeFeePayPayConfigInput(
+        body.paypayConfig,
+        existing.teamId
+      );
+      if (!paypayCheck.ok) {
+        return c.json({ success: false, error: paypayCheck.error }, 400);
+      }
+      nextPayPayConfigJson =
+        hasFeePayPayDestinationConfigured(paypayCheck.paypayConfig) ||
+        paypayCheck.paypayConfig.paypayDisplayName
+          ? JSON.stringify(paypayCheck.paypayConfig)
+          : null;
+      nextQrUrl = paypayCheck.paypayConfig.paypayQrImageUrl;
     }
 
     const nextDefaultAmount =
@@ -687,6 +991,7 @@ liffFeesRouter.put("/:id", async (c) => {
           dueDate: nextDueDate,
           allowedMethodsJson: JSON.stringify(nextAllowedMethods),
           paymentGuide: nextPaymentGuide,
+          paypayConfigJson: nextPayPayConfigJson,
           status: nextStatus,
           updatedAt: nowDate,
         })
@@ -780,10 +1085,20 @@ liffFeesRouter.put("/:id", async (c) => {
           dueDate: nextDueDate,
           allowedMethodsJson: JSON.stringify(nextAllowedMethods),
           paymentGuide: nextPaymentGuide,
+          paypayConfigJson: nextPayPayConfigJson,
           status: nextStatus,
           updatedAt: nowDate,
         })
         .where(eq(teamFeeEvents.id, feeEventId));
+    }
+
+    if (prevQrUrl && prevQrUrl !== nextQrUrl) {
+      await cleanupUnreferencedFeeQrUrls(
+        db,
+        c.env.BUCKET,
+        existing.teamId,
+        [prevQrUrl]
+      );
     }
 
     return c.json({ success: true, isDemo: false, feeEventId });
@@ -818,7 +1133,11 @@ liffFeesRouter.delete("/:id", async (c) => {
     const db = drizzle(c.env.DB);
 
     const existing = await db
-      .select({ id: teamFeeEvents.id, teamId: teamFeeEvents.teamId })
+      .select({
+        id: teamFeeEvents.id,
+        teamId: teamFeeEvents.teamId,
+        paypayConfigJson: teamFeeEvents.paypayConfigJson,
+      })
       .from(teamFeeEvents)
       .where(eq(teamFeeEvents.id, feeEventId))
       .get();
@@ -837,12 +1156,25 @@ liffFeesRouter.delete("/:id", async (c) => {
       );
     }
 
+    const prevQrUrl = sanitizeFeePayPayConfig(
+      existing.paypayConfigJson
+    ).paypayQrImageUrl;
+
     await db.batch([
       db
         .delete(teamFeeRecords)
         .where(eq(teamFeeRecords.feeEventId, feeEventId)),
       db.delete(teamFeeEvents).where(eq(teamFeeEvents.id, feeEventId)),
     ]);
+
+    if (prevQrUrl) {
+      await cleanupUnreferencedFeeQrUrls(
+        db,
+        c.env.BUCKET,
+        existing.teamId,
+        [prevQrUrl]
+      );
+    }
 
     return c.json({ success: true, isDemo: false });
   } catch (err) {
