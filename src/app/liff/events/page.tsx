@@ -69,6 +69,7 @@ import {
   formatDateKeyToJaLabel,
   formatSpecialEventTargetAudienceSummary,
   getSpecialEventCategoryMeta,
+  getSpecialEventPaymentMethodMeta,
   getSpecialEventResponseUnitMeta,
   getSpecialEventResultsVisibilityMeta,
   groupSpecialEventsForDisplay,
@@ -1482,6 +1483,12 @@ function LiffSpecialEventsContent() {
     paymentMethod?: SpecialEventPaymentMethod | null;
   }) => {
     const nextFeePaid = params.paymentStatus === "confirmed";
+    const currentEv = events.find((e) => e.id === params.eventId);
+    const prevTargetHh = currentEv?.households.find(
+      (h) => h.householdKey === params.householdKey
+    );
+    const wasAlreadyConfirmed = prevTargetHh?.paymentStatus === "confirmed";
+
     try {
       suppressInvalidationReloadUntilRef.current = Date.now() + 3_000;
       const res = await fetch(
@@ -1564,10 +1571,19 @@ function LiffSpecialEventsContent() {
                 ? null
                 : targetHh.paymentReportedByName,
               paymentConfirmedAt: isConfirmed
-                ? json.paymentConfirmedAt || new Date().toISOString()
+                ? wasAlreadyConfirmed
+                  ? targetHh.paymentConfirmedAtIso ||
+                    json.paymentConfirmedAt ||
+                    new Date().toISOString()
+                  : json.paymentConfirmedAt || new Date().toISOString()
                 : null,
               paymentConfirmedByName: isConfirmed
-                ? json.paymentConfirmedByName || activeUserName || "幹事"
+                ? wasAlreadyConfirmed
+                  ? targetHh.paymentConfirmedByName ||
+                    json.paymentConfirmedByName ||
+                    activeUserName ||
+                    "幹事"
+                  : json.paymentConfirmedByName || activeUserName || "幹事"
                 : null,
               updatedByUserId: null,
               updatedByName: targetHh.updatedByName,
@@ -1578,9 +1594,21 @@ function LiffSpecialEventsContent() {
         })
       );
 
+      const finalMethod =
+        json.paymentMethod !== undefined
+          ? json.paymentMethod
+          : params.paymentMethod ?? prevTargetHh?.paymentMethod ?? null;
+      const methodLabel = finalMethod
+        ? getSpecialEventPaymentMethodMeta(finalMethod).shortLabel
+        : "";
+
       toast.success(
         resolvedStatus === "confirmed"
-          ? "受領確認を完了しました！"
+          ? wasAlreadyConfirmed && methodLabel
+            ? `集金手段を「${methodLabel}」に更新しました！`
+            : methodLabel
+            ? `受領確認（${methodLabel}）を完了しました！`
+            : "受領確認を完了しました！"
           : resolvedStatus === "reported"
           ? "確認待ち（申告済）に戻しました"
           : "未申告へ戻しました"

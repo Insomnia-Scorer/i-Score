@@ -1478,6 +1478,7 @@ liffFeesRouter.post("/:id/confirm", async (c) => {
         : existingRec.adminNote;
 
     if (nextStatus === "confirmed") {
+      const wasAlreadyConfirmed = existingRec.status === "confirmed";
       const method =
         body.paymentMethod !== undefined
           ? normalizeFeePaymentMethod(body.paymentMethod, "cash")
@@ -1493,9 +1494,15 @@ liffFeesRouter.post("/:id/confirm", async (c) => {
           paymentMethod: method,
           reportedAt: existingRec.reportedAt || nowDate,
           reportedByName: existingRec.reportedByName || confirmerName.slice(0, 60),
-          confirmedAt: nowDate,
-          confirmedByUserId: access.primaryUserId || null,
-          confirmedByName: confirmerName.slice(0, 60),
+          confirmedAt: wasAlreadyConfirmed
+            ? existingRec.confirmedAt || nowDate
+            : nowDate,
+          confirmedByUserId: wasAlreadyConfirmed
+            ? existingRec.confirmedByUserId || access.primaryUserId || null
+            : access.primaryUserId || null,
+          confirmedByName: wasAlreadyConfirmed
+            ? existingRec.confirmedByName || confirmerName.slice(0, 60)
+            : confirmerName.slice(0, 60),
           adminNote: nextAdminNote,
           updatedAt: nowDate,
         })

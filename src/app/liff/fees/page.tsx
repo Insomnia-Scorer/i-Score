@@ -243,6 +243,12 @@ function LiffFeesContent() {
 
   const [busyRecordId, setBusyRecordId] = useState<string | null>(null);
   const [busyBatchEventId, setBusyBatchEventId] = useState<string | null>(null);
+  const [directMethodByEvent, setDirectMethodByEvent] = useState<
+    Record<string, FeePaymentMethod>
+  >({});
+  const [methodPickerRecordId, setMethodPickerRecordId] = useState<
+    string | null
+  >(null);
 
   const [isCreateOrEditOpen, setIsCreateOrEditOpen] = useState<boolean>(false);
   const [editingEvent, setEditingEvent] = useState<FeeEventDetailItem | null>(
@@ -579,11 +585,26 @@ function LiffFeesContent() {
     const todayKey = getTodayIsoLocal();
     const prevSnapshot = events;
 
+    const currentEv = events.find((e) => e.id === eventId);
+    const currentRec = currentEv?.records.find((r) => r.id === recordId);
+    const wasAlreadyConfirmed = currentRec?.status === "confirmed";
+    const resolvedMethod =
+      nextStatus === "unpaid"
+        ? null
+        : paymentMethod || currentRec?.paymentMethod || "cash";
+    const resolvedMethodLabel = resolvedMethod
+      ? getFeePaymentMethodMeta(resolvedMethod).shortLabel
+      : "";
+
+    setMethodPickerRecordId(null);
+
     setEvents((curr) =>
       curr.map((ev) => {
         if (ev.id !== eventId) return ev;
         const nextRecs = ev.records.map((r) => {
           if (r.id !== recordId) return r;
+          const keepConfirmedMeta =
+            nextStatus === "confirmed" && r.status === "confirmed";
           const effMethod = paymentMethod || r.paymentMethod || "cash";
           const mMeta = getFeePaymentMethodMeta(effMethod);
           return {
@@ -606,11 +627,26 @@ function LiffFeesContent() {
                 : nextStatus === "reported"
                 ? r.reportedAtLabel || nowLabel
                 : r.reportedAtLabel,
-            confirmedAtSec: nextStatus === "confirmed" ? nowSec : 0,
-            confirmedAtLabel: nextStatus === "confirmed" ? nowLabel : "",
+            confirmedAtSec:
+              nextStatus === "confirmed"
+                ? keepConfirmedMeta
+                  ? r.confirmedAtSec || nowSec
+                  : nowSec
+                : 0,
+            confirmedAtLabel:
+              nextStatus === "confirmed"
+                ? keepConfirmedMeta
+                  ? r.confirmedAtLabel || nowLabel
+                  : nowLabel
+                : "",
             confirmedByName:
               nextStatus === "confirmed"
-                ? myDisplayName || callerName || "会計担当"
+                ? keepConfirmedMeta
+                  ? r.confirmedByName ||
+                    myDisplayName ||
+                    callerName ||
+                    "会計担当"
+                  : myDisplayName || callerName || "会計担当"
                 : null,
           };
         });
@@ -618,12 +654,17 @@ function LiffFeesContent() {
       })
     );
 
+    const successToastText =
+      nextStatus === "confirmed"
+        ? wasAlreadyConfirmed && resolvedMethodLabel
+          ? `集金手段を「${resolvedMethodLabel}」に更新しました`
+          : resolvedMethodLabel
+          ? `受領確認（${resolvedMethodLabel}）を記録しました！`
+          : "受領確認を記録しました！"
+        : "明細ステータスを更新しました";
+
     if (effectiveTeamId === "demo-team" || isDemo) {
-      toast.success(
-        nextStatus === "confirmed"
-          ? "受領確認を記録しました！"
-          : "明細ステータスを更新しました"
-      );
+      toast.success(successToastText);
       return;
     }
 
@@ -650,11 +691,7 @@ function LiffFeesContent() {
         throw new Error(data.error || "受領確認の保存に失敗しました");
       }
       invalidateLiffApiCache();
-      toast.success(
-        nextStatus === "confirmed"
-          ? "受領確認を記録しました！"
-          : "明細ステータスを更新しました"
-      );
+      toast.success(successToastText);
       void loadFees(true);
     } catch (err) {
       setEvents(prevSnapshot);
@@ -1206,6 +1243,22 @@ function LiffFeesContent() {
                 activeRowFilter === "all" ? true : r.status === activeRowFilter
               );
               const isBatchBusy = busyBatchEventId === event.id;
+              const directMethod: FeePaymentMethod =
+                directMethodByEvent[event.id] ||
+                event.allowedMethods[0] ||
+                "cash";
+              const directMethodMeta = getFeePaymentMethodMeta(directMethod);
+              const orderedFeeMethods = [
+                ...FEE_PAYMENT_METHODS.filter((m) =>
+                  event.allowedMethods.includes(m.id)
+                ),
+                ...FEE_PAYMENT_METHODS.filter(
+                  (m) => !event.allowedMethods.includes(m.id)
+                ),
+              ];
+              const directSelectorMethods = FEE_PAYMENT_METHODS.filter(
+                (m) => event.allowedMethods.includes(m.id) || m.id === "other"
+              );
 
               return (
                 <article
@@ -1676,6 +1729,40 @@ function LiffFeesContent() {
                               </button>
                             </div>
 
+                            {canManageFees && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <span className="text-[10.5px] font-black text-muted-foreground">
+                                  直接受領の手段:
+                                </span>
+                                {directSelectorMethods.map((m) => {
+                                  const active = directMethod === m.id;
+                                  return (
+                                    <button
+                                      key={m.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setDirectMethodByEvent((prev) => ({
+                                          ...prev,
+                                          [event.id]: m.id,
+                                        }))
+                                      }
+                                      className={cn(
+                                        "px-2.5 py-1 rounded-lg border text-[10.5px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer",
+                                        active
+                                          ? m.id === "paypay"
+                                            ? "bg-[#FF0033] border-[#FF0033] text-white"
+                                            : "bg-[#0f172a] border-[#0f172a] text-white dark:bg-teal-600 dark:border-teal-600"
+                                          : "bg-card border-border text-foreground hover:bg-muted"
+                                      )}
+                                    >
+                                      <span>{m.icon}</span>
+                                      <span>{m.shortLabel}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
                             {canManageFees && event.summary.reportedCount > 0 && (
                               <button
                                 type="button"
@@ -1705,140 +1792,271 @@ function LiffFeesContent() {
                           ) : (
                             visibleRecords.map((rec) => {
                               const isRowBusy = busyRecordId === rec.id;
+                              const isPickerOpen =
+                                canManageFees && methodPickerRecordId === rec.id;
+
                               return (
                                 <div
                                   key={rec.id}
                                   className={cn(
-                                    "px-3.5 py-2.5 flex items-center justify-between gap-2",
+                                    "px-3.5 py-2.5 space-y-2",
                                     rec.status === "reported"
                                       ? "bg-amber-500/8"
                                       : ""
                                   )}
                                 >
-                                  <div className="min-w-0 flex-1 space-y-0.5">
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      {rec.uniformNumber && (
-                                        <span className="px-1.5 py-0.2 rounded bg-slate-800 text-white text-[10px] font-black tabular-nums">
-                                          #{rec.uniformNumber}
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        {rec.uniformNumber && (
+                                          <span className="px-1.5 py-0.2 rounded bg-slate-800 text-white text-[10px] font-black tabular-nums">
+                                            #{rec.uniformNumber}
+                                          </span>
+                                        )}
+                                        <span className="text-xs font-black text-foreground truncate">
+                                          {rec.targetName}
                                         </span>
-                                      )}
-                                      <span className="text-xs font-black text-foreground truncate">
-                                        {rec.targetName}
-                                      </span>
-                                      <span className="text-xs font-black text-muted-foreground tabular-nums">
-                                        {formatYen(rec.amount)}
-                                      </span>
-                                      <span
-                                        className={cn(
-                                          "px-1.5 py-0.2 rounded-full text-[9.5px] font-black border",
-                                          rec.status === "confirmed"
-                                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35"
+                                        <span className="text-xs font-black text-muted-foreground tabular-nums">
+                                          {formatYen(rec.amount)}
+                                        </span>
+                                        <span
+                                          className={cn(
+                                            "px-1.5 py-0.2 rounded-full text-[9.5px] font-black border",
+                                            rec.status === "confirmed"
+                                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35"
+                                              : rec.status === "reported"
+                                              ? "bg-amber-500 text-slate-950 border-amber-500"
+                                              : "bg-muted text-muted-foreground border-border"
+                                          )}
+                                        >
+                                          {rec.status === "confirmed"
+                                            ? "受領済"
                                             : rec.status === "reported"
-                                            ? "bg-amber-500 text-slate-950 border-amber-500"
-                                            : "bg-muted text-muted-foreground border-border"
-                                        )}
-                                      >
-                                        {rec.status === "confirmed"
-                                          ? "受領済"
-                                          : rec.status === "reported"
-                                          ? "確認待ち"
-                                          : "未納"}
-                                      </span>
-                                    </div>
+                                            ? "確認待ち"
+                                            : "未納"}
+                                        </span>
+                                      </div>
 
-                                    {(rec.paymentMethodLabel ||
-                                      rec.payerNote ||
-                                      rec.adminNote ||
-                                      rec.confirmedAtLabel) && (
-                                      <div className="text-[10.5px] font-bold text-muted-foreground space-y-0.5">
-                                        {(rec.paymentMethodLabel ||
-                                          rec.payerNote) && (
-                                          <p className="truncate">
-                                            {rec.paymentMethodIcon}{" "}
-                                            {rec.paymentMethodLabel}
-                                            {rec.payerNote
-                                              ? `：${rec.payerNote}`
-                                              : ""}
-                                            {rec.reportedAtLabel &&
-                                            rec.status === "reported"
-                                              ? `（${rec.reportedAtLabel}）`
-                                              : ""}
-                                          </p>
-                                        )}
-                                        {rec.status === "confirmed" &&
-                                          rec.confirmedAtLabel && (
-                                            <p className="text-[10px] text-emerald-700 dark:text-emerald-400 tabular-nums">
-                                              ✓ {rec.confirmedAtLabel}{" "}
-                                              {rec.confirmedByName
-                                                ? `${rec.confirmedByName}確認`
-                                                : "受領確認"}
+                                      {((canManageFees &&
+                                        rec.status !== "unpaid") ||
+                                        rec.paymentMethodLabel ||
+                                        rec.payerNote ||
+                                        rec.adminNote ||
+                                        rec.confirmedAtLabel) && (
+                                        <div className="text-[10.5px] font-bold text-muted-foreground space-y-0.5 pt-0.5">
+                                          {((canManageFees &&
+                                            rec.status !== "unpaid") ||
+                                            rec.paymentMethodLabel ||
+                                            rec.payerNote) && (
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              {canManageFees &&
+                                              rec.status !== "unpaid" ? (
+                                                <button
+                                                  type="button"
+                                                  disabled={isRowBusy}
+                                                  onClick={() =>
+                                                    setMethodPickerRecordId(
+                                                      (prev) =>
+                                                        prev === rec.id
+                                                          ? null
+                                                          : rec.id
+                                                    )
+                                                  }
+                                                  className={cn(
+                                                    "px-1.5 py-0.5 rounded-md text-[10px] font-black inline-flex items-center gap-0.5 cursor-pointer transition-opacity disabled:opacity-50 shrink-0",
+                                                    rec.paymentMethodLabel
+                                                      ? rec.paymentMethod ===
+                                                        "paypay"
+                                                        ? "bg-[#FF0033] text-white hover:bg-[#E0002B]"
+                                                        : "bg-muted text-foreground border border-border hover:bg-muted/80"
+                                                      : "bg-muted/60 text-muted-foreground border border-dashed border-border hover:bg-muted"
+                                                  )}
+                                                  title="タップして集金手段を変更"
+                                                >
+                                                  <span>
+                                                    {rec.paymentMethodLabel
+                                                      ? `${rec.paymentMethodIcon} ${rec.paymentMethodLabel}`
+                                                      : "+ 手段設定"}
+                                                  </span>
+                                                  <ChevronDown className="w-2.5 h-2.5" />
+                                                </button>
+                                              ) : (
+                                                rec.paymentMethodLabel && (
+                                                  <span className="shrink-0">
+                                                    {rec.paymentMethodIcon}{" "}
+                                                    {rec.paymentMethodLabel}
+                                                  </span>
+                                                )
+                                              )}
+                                              {(rec.payerNote ||
+                                                (rec.reportedAtLabel &&
+                                                  rec.status ===
+                                                    "reported")) && (
+                                                <span className="truncate">
+                                                  {rec.payerNote || ""}
+                                                  {rec.reportedAtLabel &&
+                                                  rec.status === "reported"
+                                                    ? `（${rec.reportedAtLabel}）`
+                                                    : ""}
+                                                </span>
+                                              )}
+                                            </div>
+                                          )}
+                                          {rec.status === "confirmed" &&
+                                            rec.confirmedAtLabel && (
+                                              <p className="text-[10px] text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                                ✓ {rec.confirmedAtLabel}{" "}
+                                                {rec.confirmedByName
+                                                  ? `${rec.confirmedByName}確認`
+                                                  : "受領確認"}
+                                              </p>
+                                            )}
+                                          {rec.adminNote && (
+                                            <p className="text-[10px] text-foreground">
+                                              会計メモ：{rec.adminNote}
                                             </p>
                                           )}
-                                        {rec.adminNote && (
-                                          <p className="text-[10px] text-foreground">
-                                            会計メモ：{rec.adminNote}
-                                          </p>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {/* 右側：管理者・会計担当用 1タップ受領ボタン ＆ 詳細編集 */}
+                                    {canManageFees && (
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {rec.status === "reported" && (
+                                          <button
+                                            type="button"
+                                            disabled={isRowBusy}
+                                            onClick={() =>
+                                              void handleAdminConfirmRecord({
+                                                eventId: event.id,
+                                                recordId: rec.id,
+                                                nextStatus: "confirmed",
+                                                paymentMethod:
+                                                  rec.paymentMethod ||
+                                                  directMethod,
+                                              })
+                                            }
+                                            className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-50"
+                                          >
+                                            {isRowBusy ? (
+                                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                            ) : (
+                                              <Check className="w-3.5 h-3.5" />
+                                            )}
+                                            <span>受領確認</span>
+                                          </button>
                                         )}
+
+                                        {rec.status === "unpaid" && (
+                                          <div className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              disabled={isRowBusy}
+                                              onClick={() =>
+                                                void handleAdminConfirmRecord({
+                                                  eventId: event.id,
+                                                  recordId: rec.id,
+                                                  nextStatus: "confirmed",
+                                                  paymentMethod: directMethod,
+                                                })
+                                              }
+                                              className={cn(
+                                                "h-8 px-2.5 rounded-lg border text-[10.5px] font-black inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors",
+                                                directMethod === "paypay"
+                                                  ? "border-[#FF0033]/40 bg-[#FF0033]/10 hover:bg-[#FF0033]/15 text-[#FF0033] dark:text-rose-300"
+                                                  : "border-border bg-muted/60 hover:bg-muted text-foreground"
+                                              )}
+                                              title={`タップで「${directMethodMeta.shortLabel}」として受領済にする`}
+                                            >
+                                              <span>
+                                                {directMethodMeta.icon}{" "}
+                                                {directMethodMeta.shortLabel}
+                                                受領
+                                              </span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={isRowBusy}
+                                              onClick={() =>
+                                                setMethodPickerRecordId((prev) =>
+                                                  prev === rec.id
+                                                    ? null
+                                                    : rec.id
+                                                )
+                                              }
+                                              className="w-7 h-8 rounded-lg border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                              aria-label="別の集金手段を選んで受領"
+                                              title="別の集金手段を選んで受領"
+                                            >
+                                              <ChevronDown className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
+                                        )}
+
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setEditingRecordTarget({
+                                              eventId: event.id,
+                                              eventTitle: event.title,
+                                              record: rec,
+                                            })
+                                          }
+                                          className="w-8 h-8 rounded-lg border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
+                                          aria-label={`${rec.targetName}の明細設定`}
+                                        >
+                                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                                        </button>
                                       </div>
                                     )}
                                   </div>
 
-                                  {/* 右側：管理者・会計担当用 1タップ受領ボタン ＆ 詳細編集 */}
-                                  {canManageFees && (
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      {rec.status === "reported" && (
-                                        <button
-                                          type="button"
-                                          disabled={isRowBusy}
-                                          onClick={() =>
-                                            void handleAdminConfirmRecord({
-                                              eventId: event.id,
-                                              recordId: rec.id,
-                                              nextStatus: "confirmed",
-                                            })
-                                          }
-                                          className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black inline-flex items-center gap-1 shadow-2xs cursor-pointer disabled:opacity-50"
-                                        >
-                                          {isRowBusy ? (
-                                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                          ) : (
-                                            <Check className="w-3.5 h-3.5" />
-                                          )}
-                                          <span>受領確認</span>
-                                        </button>
-                                      )}
-
-                                      {rec.status === "unpaid" && (
-                                        <button
-                                          type="button"
-                                          disabled={isRowBusy}
-                                          onClick={() =>
-                                            void handleAdminConfirmRecord({
-                                              eventId: event.id,
-                                              recordId: rec.id,
-                                              nextStatus: "confirmed",
-                                              paymentMethod: "cash",
-                                            })
-                                          }
-                                          className="h-8 px-2.5 rounded-lg border border-border bg-muted/60 hover:bg-muted text-[10.5px] font-black text-foreground cursor-pointer disabled:opacity-50"
-                                        >
-                                          直接受領
-                                        </button>
-                                      )}
-
+                                  {isPickerOpen && (
+                                    <div className="rounded-xl border border-border bg-muted/35 p-2 flex flex-wrap items-center gap-1.5">
+                                      <span className="text-[10px] font-black text-muted-foreground mr-0.5">
+                                        {rec.status === "confirmed"
+                                          ? "集金手段を変更:"
+                                          : "手段を選んで受領確認:"}
+                                      </span>
+                                      {orderedFeeMethods.map((m) => {
+                                        const isCurrent =
+                                          rec.paymentMethod === m.id;
+                                        return (
+                                          <button
+                                            key={m.id}
+                                            type="button"
+                                            disabled={isRowBusy}
+                                            onClick={() =>
+                                              void handleAdminConfirmRecord({
+                                                eventId: event.id,
+                                                recordId: rec.id,
+                                                nextStatus: "confirmed",
+                                                paymentMethod: m.id,
+                                              })
+                                            }
+                                            className={cn(
+                                              "px-2 py-1 rounded-lg border text-[10px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50",
+                                              isCurrent
+                                                ? m.id === "paypay"
+                                                  ? "bg-[#FF0033] text-white border-[#FF0033]"
+                                                  : "bg-[#0f172a] text-white border-[#0f172a] dark:bg-teal-600 dark:border-teal-600"
+                                                : "bg-card text-foreground border-border hover:bg-muted"
+                                            )}
+                                          >
+                                            <span>{m.icon}</span>
+                                            <span>{m.shortLabel}</span>
+                                          </button>
+                                        );
+                                      })}
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          setEditingRecordTarget({
-                                            eventId: event.id,
-                                            eventTitle: event.title,
-                                            record: rec,
-                                          })
+                                          setMethodPickerRecordId(null)
                                         }
-                                        className="w-8 h-8 rounded-lg border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground flex items-center justify-center cursor-pointer"
-                                        aria-label={`${rec.targetName}の明細設定`}
+                                        className="ml-auto px-2 py-1 rounded-md text-[10px] font-bold text-muted-foreground hover:text-foreground cursor-pointer"
                                       >
-                                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                                        閉じる
                                       </button>
                                     </div>
                                   )}

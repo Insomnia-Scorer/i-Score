@@ -11,6 +11,7 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   ClipboardList,
   Clock,
@@ -5048,6 +5049,9 @@ export function SpecialEventResponsesSummaryModal({
   const [isEditedManually, setIsEditedManually] = useState(false);
   const [isSendingLine, setIsSendingLine] = useState(false);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [directConfirmMethod, setDirectConfirmMethod] =
+    useState<SpecialEventPaymentMethod>("cash");
+  const [methodPickerKey, setMethodPickerKey] = useState<string | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -5094,7 +5098,10 @@ export function SpecialEventResponsesSummaryModal({
     setHhFilter("all");
     setPaymentFilter("all");
     setIsEditedManually(false);
-  }, [isOpen, event?.id]);
+    setMethodPickerKey(null);
+    const cfg = sanitizeSpecialEventPaymentConfig(event?.paymentConfig);
+    setDirectConfirmMethod(cfg.allowedMethods[0] || "cash");
+  }, [isOpen, event?.id, event?.paymentConfig]);
 
   if (!mounted || !isOpen || !event) return null;
 
@@ -5102,6 +5109,12 @@ export function SpecialEventResponsesSummaryModal({
   const questionTitleById = new Map(event.questions.map((q) => [q.id, q.title]));
   const paymentConfig = sanitizeSpecialEventPaymentConfig(event.paymentConfig);
   const paypayEnabled = paymentConfig.allowedMethods.includes("paypay");
+  const allowedMethodSet = new Set(paymentConfig.allowedMethods);
+  const orderedPaymentMethods = [
+    ...SPECIAL_EVENT_PAYMENT_METHODS.filter((m) => allowedMethodSet.has(m.id)),
+    ...SPECIAL_EVENT_PAYMENT_METHODS.filter((m) => !allowedMethodSet.has(m.id)),
+  ];
+  const directMethodMeta = getSpecialEventPaymentMethodMeta(directConfirmMethod);
   const reportedKeys = event.households
     .filter(
       (hh) =>
@@ -5130,6 +5143,7 @@ export function SpecialEventResponsesSummaryModal({
       } else if (onToggleFeePaid) {
         await onToggleFeePaid(householdKey, paymentStatus === "confirmed");
       }
+      setMethodPickerKey(null);
     } finally {
       setTogglingKey(null);
     }
@@ -5445,6 +5459,35 @@ export function SpecialEventResponsesSummaryModal({
                     ))}
                   </div>
 
+                  {canEditResponses && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10.5px] font-black text-muted-foreground">
+                        直接受領の手段:
+                      </span>
+                      {orderedPaymentMethods.map((m) => {
+                        const active = directConfirmMethod === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => setDirectConfirmMethod(m.id)}
+                            className={cn(
+                              "px-2.5 py-1 rounded-lg border text-[10.5px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer",
+                              active
+                                ? m.id === "paypay"
+                                  ? "bg-[#FF0033] text-white border-[#FF0033]"
+                                  : "bg-[#0f172a] text-white border-[#0f172a]"
+                                : "bg-card text-foreground border-border hover:bg-muted"
+                            )}
+                          >
+                            <span>{m.icon}</span>
+                            <span>{m.shortLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {canEditResponses &&
                     onBulkConfirmReported &&
                     reportedKeys.length > 0 && (
@@ -5557,18 +5600,49 @@ export function SpecialEventResponsesSummaryModal({
                         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                           {showPaymentBlock && (
                             <div className="flex items-center gap-1 flex-wrap">
-                              {methodMeta && (
-                                <span
-                                  className={cn(
-                                    "px-1.5 py-0.5 rounded-md text-[10px] font-black",
-                                    hh.paymentMethod === "paypay"
-                                      ? "bg-[#FF0033] text-white"
-                                      : "bg-muted text-foreground border border-border"
-                                  )}
-                                >
-                                  {methodMeta.shortLabel}
-                                </span>
-                              )}
+                              {hh.paymentStatus !== "unpaid" &&
+                                (canEditResponses ? (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdatingThis}
+                                    onClick={() =>
+                                      setMethodPickerKey((prev) =>
+                                        prev === hh.householdKey
+                                          ? null
+                                          : hh.householdKey
+                                      )
+                                    }
+                                    className={cn(
+                                      "px-1.5 py-0.5 rounded-md text-[10px] font-black inline-flex items-center gap-0.5 cursor-pointer transition-opacity disabled:opacity-50",
+                                      methodMeta
+                                        ? hh.paymentMethod === "paypay"
+                                          ? "bg-[#FF0033] text-white hover:bg-[#E0002B]"
+                                          : "bg-muted text-foreground border border-border hover:bg-muted/80"
+                                        : "bg-muted/60 text-muted-foreground border border-dashed border-border hover:bg-muted"
+                                    )}
+                                    title="タップして集金手段を変更"
+                                  >
+                                    <span>
+                                      {methodMeta
+                                        ? `${methodMeta.icon} ${methodMeta.shortLabel}`
+                                        : "+ 手段設定"}
+                                    </span>
+                                    <ChevronDown className="w-2.5 h-2.5" />
+                                  </button>
+                                ) : (
+                                  methodMeta && (
+                                    <span
+                                      className={cn(
+                                        "px-1.5 py-0.5 rounded-md text-[10px] font-black",
+                                        hh.paymentMethod === "paypay"
+                                          ? "bg-[#FF0033] text-white"
+                                          : "bg-muted text-foreground border border-border"
+                                      )}
+                                    >
+                                      {methodMeta.shortLabel}
+                                    </span>
+                                  )
+                                ))}
 
                               {canEditResponses ? (
                                 hh.paymentStatus === "reported" ? (
@@ -5580,7 +5654,7 @@ export function SpecialEventResponsesSummaryModal({
                                         void handleApplyPaymentStatus(
                                           hh.householdKey,
                                           "confirmed",
-                                          hh.paymentMethod
+                                          hh.paymentMethod || directConfirmMethod
                                         )
                                       }
                                       className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
@@ -5632,24 +5706,48 @@ export function SpecialEventResponsesSummaryModal({
                                     </span>
                                   </button>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    disabled={isUpdatingThis}
-                                    onClick={() =>
-                                      void handleApplyPaymentStatus(
-                                        hh.householdKey,
-                                        "confirmed",
-                                        hh.paymentMethod
-                                      )
-                                    }
-                                    className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                                    title="タップで受領済にする"
-                                  >
-                                    <Coins className="w-3 h-3" />
-                                    <span>
-                                      {hh.totalFeeAmount.toLocaleString()}円 未申告→確認
-                                    </span>
-                                  </button>
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={isUpdatingThis}
+                                      onClick={() =>
+                                        void handleApplyPaymentStatus(
+                                          hh.householdKey,
+                                          "confirmed",
+                                          directConfirmMethod
+                                        )
+                                      }
+                                      className={cn(
+                                        "px-2.5 py-1 rounded-lg border text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer transition-colors",
+                                        directConfirmMethod === "paypay"
+                                          ? "border-[#FF0033]/40 bg-[#FF0033]/10 hover:bg-[#FF0033]/15 text-[#FF0033] dark:text-rose-300"
+                                          : "border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300"
+                                      )}
+                                      title={`タップで「${directMethodMeta.shortLabel}」として受領済にする`}
+                                    >
+                                      <Coins className="w-3 h-3" />
+                                      <span>
+                                        {hh.totalFeeAmount.toLocaleString()}円{" "}
+                                        {directMethodMeta.shortLabel}で受領
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isUpdatingThis}
+                                      onClick={() =>
+                                        setMethodPickerKey((prev) =>
+                                          prev === hh.householdKey
+                                            ? null
+                                            : hh.householdKey
+                                        )
+                                      }
+                                      className="px-1.5 py-1 rounded-lg border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                      aria-label="別の集金手段を選んで受領"
+                                      title="別の集金手段を選んで受領"
+                                    >
+                                      <ChevronDown className="w-3 h-3" />
+                                    </button>
+                                  </div>
                                 )
                               ) : (
                                 <span
@@ -5688,6 +5786,53 @@ export function SpecialEventResponsesSummaryModal({
                           )}
                         </div>
                       </div>
+
+                      {canEditResponses &&
+                        showPaymentBlock &&
+                        methodPickerKey === hh.householdKey && (
+                          <div className="rounded-xl border border-border bg-muted/35 p-2 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-black text-muted-foreground mr-0.5">
+                              {hh.paymentStatus === "confirmed"
+                                ? "集金手段を変更:"
+                                : "手段を選んで受領確認:"}
+                            </span>
+                            {orderedPaymentMethods.map((m) => {
+                              const isCurrent = hh.paymentMethod === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  disabled={isUpdatingThis}
+                                  onClick={() =>
+                                    void handleApplyPaymentStatus(
+                                      hh.householdKey,
+                                      "confirmed",
+                                      m.id
+                                    )
+                                  }
+                                  className={cn(
+                                    "px-2 py-1 rounded-lg border text-[10px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50",
+                                    isCurrent
+                                      ? m.id === "paypay"
+                                        ? "bg-[#FF0033] text-white border-[#FF0033]"
+                                        : "bg-[#0f172a] text-white border-[#0f172a]"
+                                      : "bg-card text-foreground border-border hover:bg-muted"
+                                  )}
+                                >
+                                  <span>{m.icon}</span>
+                                  <span>{m.shortLabel}</span>
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => setMethodPickerKey(null)}
+                              className="ml-auto px-2 py-1 rounded-md text-[10px] font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              閉じる
+                            </button>
+                          </div>
+                        )}
 
                       {showPaymentBlock && hh.payerNote && (
                         <div className="px-2.5 py-1 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-bold text-amber-900 dark:text-amber-200">

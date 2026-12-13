@@ -2821,6 +2821,18 @@ liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
         : existingNote;
 
     if (nextStatus === "confirmed") {
+      const wasAlreadyConfirmed = existingResp.paymentStatus === "confirmed";
+      const keptConfirmedAt = wasAlreadyConfirmed
+        ? existingResp.paymentConfirmedAt || now
+        : now;
+      const keptConfirmedAtIso =
+        keptConfirmedAt instanceof Date
+          ? keptConfirmedAt.toISOString()
+          : nowIso;
+      const keptConfirmedBy = wasAlreadyConfirmed
+        ? (existingResp.paymentConfirmedByName || "").trim() || confirmerName
+        : confirmerName;
+
       await db
         .update(teamSpecialEventResponses)
         .set({
@@ -2828,8 +2840,8 @@ liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
           paymentStatus: "confirmed",
           paymentMethod: resolvedMethod,
           payerNote: resolvedNote,
-          paymentConfirmedAt: now,
-          paymentConfirmedByName: confirmerName,
+          paymentConfirmedAt: keptConfirmedAt,
+          paymentConfirmedByName: keptConfirmedBy,
           updatedAt: now,
         })
         .where(
@@ -2846,8 +2858,8 @@ liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
         paymentStatus: "confirmed" as SpecialEventPaymentStatus,
         paymentMethod: resolvedMethod,
         payerNote: resolvedNote,
-        paymentConfirmedAt: nowIso,
-        paymentConfirmedByName: confirmerName,
+        paymentConfirmedAt: keptConfirmedAtIso,
+        paymentConfirmedByName: keptConfirmedBy,
       });
     }
 
