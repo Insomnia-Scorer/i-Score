@@ -177,7 +177,7 @@ function openViaPopupOrAnchor(targetUrl: string): void {
  */
 export function openExternalUrlInDefaultBrowser(
   rawUrl: string,
-  options?: { liff?: Liff | null }
+  options?: { liff?: Liff | null; preserveExactQuery?: boolean }
 ): boolean {
   if (typeof window === "undefined") return false;
   const trimmed = rawUrl.trim();
@@ -201,6 +201,11 @@ export function openExternalUrlInDefaultBrowser(
     return true;
   }
 
+  const host = parsed.hostname.toLowerCase();
+  const isPayPayHost =
+    host === "paypay.ne.jp" || host.endsWith(".paypay.ne.jp");
+  const shouldPreserveExactQuery =
+    Boolean(options?.preserveExactQuery) || isPayPayHost;
   const cleanUrl = stripLineExternalBrowserParam(parsed.toString());
   const activeLiff = options?.liff ?? getLiffInstance();
 
@@ -217,7 +222,11 @@ export function openExternalUrlInDefaultBrowser(
   }
 
   if (isLineWebViewUserAgent()) {
-    openViaPopupOrAnchor(appendLineExternalBrowserParam(cleanUrl));
+    openViaPopupOrAnchor(
+      shouldPreserveExactQuery
+        ? cleanUrl
+        : appendLineExternalBrowserParam(cleanUrl)
+    );
     return true;
   }
 

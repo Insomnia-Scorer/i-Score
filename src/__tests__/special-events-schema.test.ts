@@ -1778,6 +1778,16 @@ describe("special-events-schema", () => {
     expect(sanitizePayPayLinkUrl("https://pay.paypay.ne.jp/req_abc_123")).toBe(
       "https://pay.paypay.ne.jp/req_abc_123"
     );
+    expect(
+      sanitizePayPayLinkUrl(
+        "https://qr.paypay.ne.jp/p2p01_ABC123から送金してください"
+      )
+    ).toBe("https://qr.paypay.ne.jp/p2p01_ABC123");
+    expect(
+      sanitizePayPayLinkUrl(
+        "https://qr.paypay.ne.jp/p2p01_ABC123?openExternalBrowser=1"
+      )
+    ).toBe("https://qr.paypay.ne.jp/p2p01_ABC123");
 
     expect(
       validatePayPayLinkUrlInput("http://qr.paypay.ne.jp/insecure").ok

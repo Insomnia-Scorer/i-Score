@@ -174,4 +174,52 @@ describe("External link default-browser routing helpers", () => {
       });
     }
   });
+
+  it("does not append openExternalBrowser=1 to PayPay QR URLs even in LINE WebView fallback", () => {
+    const openSpy = vi.fn().mockReturnValue({});
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        location: { origin: ORIGIN },
+        open: openSpy,
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1 Line/14.10.0",
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const opened = openExternalUrlInDefaultBrowser(
+        "https://qr.paypay.ne.jp/p2p01_ABC123",
+        { liff: null }
+      );
+      expect(opened).toBe(true);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://qr.paypay.ne.jp/p2p01_ABC123",
+        "_blank",
+        "noopener,noreferrer"
+      );
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: prevWindow,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "navigator", {
+        value: prevNavigator,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

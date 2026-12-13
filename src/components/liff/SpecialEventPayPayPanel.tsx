@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { QrCodeSvg } from "@/components/common/QrCodeSvg";
+import { useLiff } from "@/components/liff/LiffProvider";
 import { openExternalUrlInDefaultBrowser } from "@/lib/liff/external-link";
 import {
   buildPayPayTransferMemoSuggestion,
@@ -61,6 +62,7 @@ export function SpecialEventPayPayPanel({
   submittingKey = null,
   onReportPayment,
 }: SpecialEventPayPayPanelProps) {
+  const { liff } = useLiff();
   const payableTargets = useMemo(
     () => targets.filter((t) => t.hasResponded && t.totalFeeAmount > 0),
     [targets]
@@ -287,7 +289,8 @@ export function SpecialEventPayPayPanel({
                     type="button"
                     onClick={() =>
                       void openExternalUrlInDefaultBrowser(
-                        paymentConfig.paypayLinkUrl
+                        paymentConfig.paypayLinkUrl,
+                        { liff, preserveExactQuery: true }
                       )
                     }
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#FF0033] hover:bg-[#E0002B] px-3.5 py-2 text-xs font-bold text-white transition-colors"
@@ -356,6 +359,12 @@ export function SpecialEventPayPayPanel({
                   </button>
                 </div>
               </div>
+            )}
+
+            {hasPayPayDest && (
+              <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                ※ ご自身の受取リンク・QRを同じPayPayアカウントで開くと、PayPay仕様上「支払いに使えないQRコードです」と表示されます（別アカウントの端末から開くと送金できます）。期限切れ等で開けない場合は上のPayPay IDをコピーして送金してください。
+              </p>
             )}
           </div>
         )}

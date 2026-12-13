@@ -2984,9 +2984,17 @@ export function CreateOrEditSpecialEventModal({
 
                     <div className="flex items-start gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-[10.5px] text-muted-foreground leading-relaxed">
                       <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
-                      <span>
-                        PayPay個人間送金（手数料0円・チーム内実費精算向け）として案内します。受取側のアカウントはPayPayの本人確認（eKYC）が必要です。マイコードのリンク・QRは一定期間で期限切れになる場合があるため、PayPay IDの併用登録をおすすめします。
-                      </span>
+                      <div className="space-y-1">
+                        <p>
+                          PayPayアプリ下部<strong>「送る」➔「マイコード」</strong>のリンクまたはQR画像をご登録ください（ホーム画面の店舗支払い用QRコードは使用できません）。
+                        </p>
+                        <p>
+                          ※ <strong>ご自身のPayPayアカウントでリンク・QRを開くと、PayPay仕様上「支払いに使えないQRコードです」と表示されます</strong>（動作テストはご家族や他メンバーの別アカウントから行ってください）。
+                        </p>
+                        <p>
+                          ※ チーム内実費精算（個人間送金・手数料0円）向け機能です。受取側は本人確認（eKYC）が必要で、リンク／QRは一定期間で期限切れになる場合があるため PayPay ID の併用登録をおすすめします。
+                        </p>
+                      </div>
                     </div>
                   </div>
                 )}

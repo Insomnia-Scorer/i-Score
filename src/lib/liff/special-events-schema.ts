@@ -673,8 +673,8 @@ export function sanitizePayPayLinkUrl(raw: unknown): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
 
-  const urlMatch = trimmed.match(/https:\/\/[^\s\u3000"'<>]+/i);
-  const candidate = (urlMatch ? urlMatch[0] : trimmed).replace(/[。、．，）)]+$/, "");
+  const urlMatch = trimmed.match(/https:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/i);
+  const candidate = (urlMatch ? urlMatch[0] : trimmed).replace(/[),.;!?]+$/, "");
   if (/[\u0000-\u001F\u007F]/.test(candidate)) return "";
 
   try {
@@ -684,6 +684,7 @@ export function sanitizePayPayLinkUrl(raw: unknown): string {
     if (host !== "paypay.ne.jp" && !host.endsWith(".paypay.ne.jp")) {
       return "";
     }
+    parsed.searchParams.delete("openExternalBrowser");
     return parsed.toString().slice(0, 500);
   } catch {
     return "";
