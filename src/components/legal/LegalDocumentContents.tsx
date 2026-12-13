@@ -18,9 +18,9 @@ import {
 const PROHIBITED_ITEMS = [
   "法令、裁判所の判決・命令、または公序良俗に違反する行為（自動車・自転車等の運転中におけるスマートフォン操作・画面注視を含みます）",
   "当運営、所属チーム関係者、対戦相手、審判員、その他第三者の知的財産権、肖像権、プライバシー、名誉その他の権利・利益を侵害する行為",
-  "チーム招待コード、限定公開の試合映像URL、アルバム写真、配布資料、メンバーの連絡先・個人情報等を権限なく外部やSNS等へ漏洩・無断転載する行為",
-  "虚偽の情報の登録、第三者へのなりすまし、または権限のないチーム・データへの不正アクセスを試みる行為",
-  "本サービスを営利目的の勧誘、広告宣伝、営業活動、政治活動、宗教活動等に不正利用する行為",
+  "チーム招待コード、限定公開の試合映像URL、アルバム写真、配布資料、PayPay ID・送金リンク・QRコード画像・振込先等の集金情報、その他メンバーの連絡先・個人情報を権限なく外部やSNS等へ漏洩・無断転載する行為",
+  "虚偽の情報の登録（支払完了の虚偽申告を含みます）、第三者へのなりすまし、または権限のないチーム・データへの不正アクセスを試みる行為",
+  "本サービスを営利目的の勧誘、広告宣伝、営業活動、外部送金サービス（PayPay等）の規約に反する商業・営利取引、政治活動、宗教活動等に不正利用する行為",
   "サーバーやネットワークに過度な負荷をかける行為、その他本サービスの正常な運営やセキュリティを妨害する行為",
 ] as const;
 
@@ -57,6 +57,11 @@ const COLLECTED_DATA_ITEMS = [
   },
   {
     num: "⑦",
+    title: "行事回答・集金管理・送金案内情報",
+    desc: "行事・アンケートの出欠・回答内容、集金・会費台帳および有料行事の負担金額・支払申告ステータス（未納／申告済／受領確認済）・支払方法区分・申告者メモ・会計メモ・受領確認日時、ならびに管理者・会計担当が任意登録するPayPay受取人表示名・PayPay ID・送金／マイコードURL・QRコード画像（Cloudflare R2保管）。なお、PayPay残高・銀行口座番号・クレジットカード番号・PayPayアプリ上の実際の送金履歴等の決済情報は、本サービスでは一切取得・保持しません",
+  },
+  {
+    num: "⑧",
     title: "通信・端末情報",
     desc: "IPアドレス、User-Agent、Cookie、Web Storage（localStorage・sessionStorage）、および端末内データベース（IndexedDB）",
   },
@@ -65,6 +70,7 @@ const COLLECTED_DATA_ITEMS = [
 const USAGE_PURPOSES = [
   "LINEミニアプリにおける本人認証、参加承認管理、およびチーム単位のデータアクセス隔離のため",
   "予定共有、グループ別（選手・母・父・スタッフ）出欠確認、当番班割当、遠征配車編成、および隊列ライブマップによる移動・合流状況共有のため",
+  "行事・アンケートの出欠・回答集計、およびチーム内の部費・遠征費・行事参加費等の実費精算における支払申告・受領確認・外部送金アプリへの案内のため",
   "スコアブック記録・早稲田式清書出力、LINE試合速報、個人・チーム成績集計、成長推移レポート管理、およびYouTube試合映像による振り返りのため",
   "スコアブック撮影画像のAI文字認識（OCR）入力補助、およびグラウンド・施設情報のAI検索補助のため",
   "LINE共有ピッカーによる連絡共有、およびチーム管理者が明示的に有効化した場合の週末予定リマインド等のLINEグループ通知配信（初期値OFF）のため",
@@ -100,11 +106,11 @@ export function TermsDocumentContent({
             <FileText className="w-4 h-4" />
           </span>
           <h2 className="text-sm font-black text-white truncate">
-            利用規約・免責事項（全10条）
+            利用規約・免責事項（全11条）
           </h2>
         </div>
         <span className="text-[10px] font-bold text-slate-300 shrink-0">
-          改定: 2026年11月18日
+          改定: 2026年12月13日
         </span>
       </div>
 
@@ -136,6 +142,10 @@ export function TermsDocumentContent({
             <p>
               ・<strong className="font-black">配車・移動の責任：</strong>
               本サービスは連絡補助ツールであり、事故・保険確認・チャイルドシート着用・実費精算はチームおよび当事者間で対応してください。
+            </p>
+            <p>
+              ・<strong className="font-black">集金・PayPay送金案内の免責：</strong>
+              集金台帳・行事集金は決済代行や資金預かりを行わない補助機能です。誤送金・未払い・返金・リンク期限切れ等は当事者間で解決してください。
             </p>
             <p>
               ・<strong className="font-black">肖像権配慮とマスター保管：</strong>
@@ -269,11 +279,35 @@ export function TermsDocumentContent({
           </div>
         </div>
 
-        {/* 第7条 */}
+        {/* 第7条（新設） */}
         <div className={styles.card}>
           <h3 className={styles.h3}>
             <span className={styles.badge}>7</span>
-            <span>第7条（禁止事項）</span>
+            <span>
+              第7条（集金・会費管理および外部送金サービス（PayPay等）利用に関する免責）
+            </span>
+          </h3>
+          <div className="space-y-1.5">
+            <p className={styles.p}>
+              1. 本サービスの「集金・会費台帳」および「行事・アンケート」における集金管理・支払申告・受領確認・PayPay送金案内機能は、チーム内の連絡および出納確認を補助するための記録・案内ツールであり、当運営がアプリ内決済、決済代行、資金移動、金銭の預かり・保管、または手数料徴収を行うものではありません。
+            </p>
+            <p className={styles.p}>
+              2. 現金、銀行振込、PayPayその他の送金手段による実際の金銭の授受は、すべて利用者および所属チーム・受取先間の責任において行われるものとします。送金先アカウント情報（PayPay ID、送金リンク、QRコード画像、振込先等）の登録誤り、リンク・QRの有効期限切れ、受取側の本人確認（eKYC）未完了、送金金額の相違、誤送金、二重送金、未払い、返金請求、受領確認の遅延・行き違いその他金銭に関する一切のトラブルおよび損害について、当運営は一切関与せず責任を負いません。
+            </p>
+            <p className={styles.p}>
+              3. PayPayその他の外部送金サービスを利用して送金先を案内する場合は、所属チーム内の会費・遠征費・備品代等の実費精算の範囲でのみ利用するものとし、営利目的の販売・商取引等、各外部サービス事業者が定める利用規約・ガイドラインに違反する態様で利用してはなりません。
+            </p>
+            <p className={styles.p}>
+              4. 「PayPay」はPayPay株式会社の登録商標または商標であり、本サービスはPayPay株式会社との業務提携・代理・推奨関係にあるものではありません。外部送金アプリの仕様変更、メンテナンス、システム障害等によりリンク遷移や読取りが正常に動作しない場合であっても、当運営は責任を負いません。
+            </p>
+          </div>
+        </div>
+
+        {/* 第8条 */}
+        <div className={styles.card}>
+          <h3 className={styles.h3}>
+            <span className={styles.badge}>8</span>
+            <span>第8条（禁止事項）</span>
           </h3>
           <p className={styles.p}>
             利用者は、本サービスの利用にあたり、以下の各号に該当する行為をしてはなりません。
@@ -288,15 +322,15 @@ export function TermsDocumentContent({
           </div>
         </div>
 
-        {/* 第8条 */}
+        {/* 第9条 */}
         <div className={styles.card}>
           <h3 className={styles.h3}>
-            <span className={styles.badge}>8</span>
-            <span>第8条（サービスの変更・中断・終了および免責事項）</span>
+            <span className={styles.badge}>9</span>
+            <span>第9条（サービスの変更・中断・終了および免責事項）</span>
           </h3>
           <div className="space-y-1.5">
             <p className={styles.p}>
-              1. 当運営は、システム保守、セキュリティ対応、天災地変、または連携する外部プラットフォーム（LINEヤフー、Cloudflare®、Google Maps、Google Gemini、YouTube等）の仕様変更・通信障害・利用制限等により、事前の予告なく本サービスの全部または一部を変更、中断、または終了することがあります。
+              1. 当運営は、システム保守、セキュリティ対応、天災地変、または連携・遷移先の外部プラットフォーム（LINEヤフー、Cloudflare®、Google Maps、Google Gemini、YouTube、PayPay等）の仕様変更・通信障害・利用制限等により、事前の予告なく本サービスの全部または一部を変更、中断、または終了することがあります。
             </p>
             <p className={styles.p}>
               2. 当運営は、本サービスに事実上または法律上の瑕疵（安全性、信頼性、正確性、完全性、特定目的への適合性、セキュリティ上の欠陥、エラー・バグ等を含みます）がないことを明示的にも黙示的にも保証しません。
@@ -307,22 +341,22 @@ export function TermsDocumentContent({
           </div>
         </div>
 
-        {/* 第9条 */}
+        {/* 第10条 */}
         <div className={styles.card}>
           <h3 className={styles.h3}>
-            <span className={styles.badge}>9</span>
-            <span>第9条（反社会的勢力の排除）</span>
+            <span className={styles.badge}>10</span>
+            <span>第10条（反社会的勢力の排除）</span>
           </h3>
           <p className={styles.p}>
             利用者は、現在および将来にわたり、暴力団、暴力団員、暴力団準構成員、総会屋、社会運動等標ぼうゴロ、特殊知能暴力集団その他これらに準ずる反社会的勢力に該当しないこと、ならびに反社会的勢力と資金提供・便宜供与その他いかなる不当な関係も有しないことを表明し保証します。当運営は、利用者が本条に違反したと判断した場合、何らの催告なく直ちに本サービスの利用停止または登録削除を行うことができます。
           </p>
         </div>
 
-        {/* 第10条 */}
+        {/* 第11条 */}
         <div className={styles.card}>
           <h3 className={styles.h3}>
-            <span className={styles.badge}>10</span>
-            <span>第10条（規約の改定・準拠法・合意管轄・お問い合わせ）</span>
+            <span className={styles.badge}>11</span>
+            <span>第11条（規約の改定・準拠法・合意管轄・お問い合わせ）</span>
           </h3>
           <div className="space-y-1.5">
             <p className={styles.p}>
@@ -356,7 +390,7 @@ export function TermsDocumentContent({
 
           <div className="pt-2 border-t border-border text-[10px] font-bold text-muted-foreground flex items-center justify-between">
             <span>制定: 2026年4月1日</span>
-            <span>改定: 2026年11月18日</span>
+            <span>改定: 2026年12月13日</span>
           </div>
         </div>
 
@@ -418,7 +452,7 @@ export function PrivacyDocumentContent({
           </h2>
         </div>
         <span className="text-[10px] font-bold text-slate-300 shrink-0">
-          改定: 2026年11月18日
+          改定: 2026年12月13日
         </span>
       </div>
 
@@ -450,6 +484,10 @@ export function PrivacyDocumentContent({
             <p>
               ・<strong className="text-foreground">ケガ・体調メモ＆非公開体重の保護：</strong>
               詳細なコンディショニングメモは指導者・管理者のみに制限し、体重の非公開設定時もサーバー側で自動マスクされます。
+            </p>
+            <p>
+              ・<strong className="text-foreground">集金メモの権限保護＆決済情報の非保持：</strong>
+              他世帯の支払申告メモ・会計メモは権限に応じサーバー側で自動マスクし、PayPay残高・口座番号・カード情報等の決済情報は一切取得しません。
             </p>
             <p>
               ・<strong className="text-foreground">GPS常時追跡なし＆写真EXIF自動除去：</strong>
@@ -566,13 +604,13 @@ export function PrivacyDocumentContent({
           </h3>
           <div className="space-y-1.5">
             <p className={styles.p}>
-              1. 本サービスに登録された予定・出欠・配車・名簿・成績・写真等のデータは、承認済みの所属チームメンバー（<code className="px-1 py-0.5 rounded bg-muted text-foreground font-mono text-[11px]">active</code>）および当該クラブ管理者のみがアクセスできる単位で論理的に隔離されます。
+              1. 本サービスに登録された予定・出欠・配車・名簿・成績・写真・行事回答・集金台帳等のデータは、承認済みの所属チームメンバー（<code className="px-1 py-0.5 rounded bg-muted text-foreground font-mono text-[11px]">active</code>）および当該クラブ管理者のみがアクセスできる単位で論理的に隔離されます。また、集金・会費台帳および有料行事における他世帯の支払申告メモ・会計メモは、集金管理権限を持たない一般メンバーに対してサーバー側でマスキング（非表示化）されます。
             </p>
             <p className={styles.p}>
               2. 当運営は、法令に基づく場合または人の生命・身体・財産の保護のために緊急の必要がある場合を除き、本人の同意なく個人データを第三者（所属チーム外の第三者を含みます）に提供しません。
             </p>
             <p className={styles.p}>
-              3. なお、所属メンバーが画像・資料の直接URLや限定公開の試合映像URL等をチーム外へ転送した場合、第三者が閲覧可能となるおそれがあるため、外部へのURL共有およびSNS等への無断転載は利用規約により禁止しています。
+              3. なお、所属メンバーが画像・資料の直接URL、限定公開の試合映像URL、またはPayPay ID・送金リンク・QRコード画像等の集金情報をチーム外へ転送した場合、第三者が閲覧・アクセス可能となるおそれがあるため、外部へのURL・集金情報の共有およびSNS等への無断転載は利用規約により禁止しています。
             </p>
           </div>
         </div>
@@ -593,7 +631,7 @@ export function PrivacyDocumentContent({
                 1. Cloudflare, Inc.（アメリカ合衆国）
               </div>
               <p className="text-[11px] leading-relaxed font-medium text-muted-foreground">
-                アプリケーション実行基盤（Cloudflare Workers®）、データベース（Cloudflare D1）、および写真・配布資料等のファイルストレージ（Cloudflare R2）として利用しています。
+                アプリケーション実行基盤（Cloudflare Workers®）、データベース（Cloudflare D1）、および写真・配布資料・PayPay案内用QRコード画像等のファイルストレージ（Cloudflare R2）として利用しています。
               </p>
             </div>
 
@@ -630,6 +668,15 @@ export function PrivacyDocumentContent({
                 LIFF（LINEミニアプリ）SDKによるユーザー認証、LINE共有ピッカーによる招待・連絡共有、およびMessaging APIによるグループ通知配信に利用しています。
               </p>
             </div>
+
+            <div className="p-3 rounded-xl border border-border bg-muted/25 space-y-1">
+              <div className="text-xs font-black text-foreground">
+                4. PayPay株式会社（日本・外部リンク遷移先）
+              </div>
+              <p className="text-[11px] leading-relaxed font-medium text-muted-foreground">
+                チーム管理者が任意でPayPay送金・マイコードURLを登録した場合に、利用者のタップ操作によって外部のPayPayアプリまたはWebページへ遷移するためにリンク先を表示します。本サービスからPayPay株式会社へ利用者の個人データや決済情報をAPI送信・提供するものではなく、遷移先のPayPayサービス上での情報取扱いはPayPay株式会社のプライバシーポリシーおよび利用規約に従います。
+              </p>
+            </div>
           </div>
         </div>
 
@@ -655,7 +702,7 @@ export function PrivacyDocumentContent({
               1. メンバーがチームを退団または除籍された場合、当該メンバーによるチームデータへのアクセス権は直ちに停止され、メンバー名簿・連絡先等の登録情報は削除または非表示化されます。なお、過去の試合スコアやチーム通算成績等の競技記録はチームの活動履歴として残る場合があります。
             </p>
             <p className={styles.p}>
-              2. チーム全体の削除、または本人・親権者（保護者）からの個別データの削除要望については、所属チーム管理者または下記お問い合わせ窓口にて受け付け、本人確認のうえ合理的な期間内に対応いたします。
+              2. チーム・編成・行事・集金イベント等の削除時は、関連する写真・配布資料・アップロード済みPayPay QRコード画像等のクラウドストレージ上のファイルも含め速やかに削除されます。また、本人・親権者（保護者）からの個別データの削除要望については、所属チーム管理者または下記お問い合わせ窓口にて受け付け、本人確認のうえ合理的な期間内に対応いたします。
             </p>
           </div>
         </div>
@@ -695,7 +742,7 @@ export function PrivacyDocumentContent({
 
           <div className="pt-2 border-t border-border text-[10px] font-bold text-muted-foreground flex items-center justify-between">
             <span>制定: 2026年4月1日</span>
-            <span>改定: 2026年11月18日</span>
+            <span>改定: 2026年12月13日</span>
           </div>
         </div>
 
@@ -713,7 +760,7 @@ export function PrivacyDocumentContent({
                 サービス利用規約を確認する
               </div>
               <div className="text-[11px] font-bold text-muted-foreground truncate">
-                ご利用条件・運転中の操作厳禁・配車や写真共有の免責事項
+                ご利用条件・運転中の操作厳禁・集金や配車・写真共有の免責事項
               </div>
             </div>
           </div>
