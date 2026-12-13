@@ -325,6 +325,7 @@ app.delete('/:orgId', async (c) => {
         linkRows,
         photoRows,
         matchRows,
+        specialEventRows,
       ] = await Promise.all([
         db
           .select({
@@ -375,6 +376,12 @@ app.delete('/:orgId', async (c) => {
           .where(eq(matches.teamId, teamId))
           .all()
           .catch(() => []),
+        db
+          .select({ paymentConfigJson: teamSpecialEvents.paymentConfigJson })
+          .from(teamSpecialEvents)
+          .where(eq(teamSpecialEvents.teamId, teamId))
+          .all()
+          .catch(() => []),
       ])
 
       for (const p of teamPlayerRows) {
@@ -386,6 +393,17 @@ app.delete('/:orgId', async (c) => {
       for (const d of docRows) r2Urls.push(d.fileUrl)
       for (const r of ruleRows) r2Urls.push(r.imageUrl, r.pdfUrl)
       for (const l of linkRows) r2Urls.push(l.imageUrl)
+      for (const se of specialEventRows) {
+        if (!se.paymentConfigJson) continue
+        try {
+          const parsed = JSON.parse(se.paymentConfigJson) as { paypayQrImageUrl?: unknown }
+          if (typeof parsed?.paypayQrImageUrl === 'string' && parsed.paypayQrImageUrl.trim()) {
+            r2Urls.push(parsed.paypayQrImageUrl.trim())
+          }
+        } catch {
+          // ignore invalid json
+        }
+      }
       for (const ph of photoRows) {
         for (const k of [ph.thumbKey, ph.webKey, ph.originalKey]) {
           if (k && !k.includes('..')) rawGalleryKeys.add(k)

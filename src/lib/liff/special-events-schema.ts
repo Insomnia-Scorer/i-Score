@@ -556,6 +556,287 @@ export const COMPANION_RELATION_PRESETS: readonly string[] = [
   "家族",
 ] as const;
 
+export type SpecialEventPaymentMethod =
+  | "cash"
+  | "paypay"
+  | "bank_transfer"
+  | "other";
+
+export type SpecialEventPaymentStatus = "unpaid" | "reported" | "confirmed";
+
+export interface SpecialEventPaymentMethodMeta {
+  id: SpecialEventPaymentMethod;
+  label: string;
+  shortLabel: string;
+  icon: string;
+}
+
+export const SPECIAL_EVENT_PAYMENT_METHODS: readonly SpecialEventPaymentMethodMeta[] =
+  [
+    {
+      id: "paypay",
+      label: "PayPay送金",
+      shortLabel: "PayPay",
+      icon: "📱",
+    },
+    {
+      id: "cash",
+      label: "現金（当日・手渡し）",
+      shortLabel: "現金",
+      icon: "💴",
+    },
+    {
+      id: "bank_transfer",
+      label: "銀行振込",
+      shortLabel: "振込",
+      icon: "🏦",
+    },
+    {
+      id: "other",
+      label: "その他",
+      shortLabel: "その他",
+      icon: "📝",
+    },
+  ] as const;
+
+export function getSpecialEventPaymentMethodMeta(
+  raw: string | null | undefined
+): SpecialEventPaymentMethodMeta {
+  const found = SPECIAL_EVENT_PAYMENT_METHODS.find((m) => m.id === raw);
+  return found ?? SPECIAL_EVENT_PAYMENT_METHODS[1];
+}
+
+export function normalizeSpecialEventPaymentMethod(
+  raw: unknown,
+  fallback: SpecialEventPaymentMethod = "cash"
+): SpecialEventPaymentMethod {
+  if (
+    typeof raw === "string" &&
+    SPECIAL_EVENT_PAYMENT_METHODS.some((m) => m.id === raw)
+  ) {
+    return raw as SpecialEventPaymentMethod;
+  }
+  return fallback;
+}
+
+export function normalizeSpecialEventPaymentStatus(
+  raw: unknown,
+  legacyFeePaid?: boolean | number | null
+): SpecialEventPaymentStatus {
+  if (raw === "confirmed" || legacyFeePaid === true || legacyFeePaid === 1) {
+    return "confirmed";
+  }
+  if (raw === "reported") {
+    return "reported";
+  }
+  return "unpaid";
+}
+
+export interface SpecialEventPaymentConfig {
+  allowedMethods: SpecialEventPaymentMethod[];
+  surveyBaseFeeAmount: number;
+  paypayEnabled: boolean;
+  paypayId: string;
+  paypayDisplayName: string;
+  paypayLinkUrl: string;
+  paypayQrImageUrl: string;
+  paymentGuide: string;
+  paymentDueDate: string | null;
+}
+
+export const DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG: SpecialEventPaymentConfig = {
+  allowedMethods: ["cash"],
+  surveyBaseFeeAmount: 0,
+  paypayEnabled: false,
+  paypayId: "",
+  paypayDisplayName: "",
+  paypayLinkUrl: "",
+  paypayQrImageUrl: "",
+  paymentGuide: "",
+  paymentDueDate: null,
+};
+
+export function sanitizePayPayId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001F\u007F\s　]+/g, "")
+    .trim()
+    .slice(0, 64);
+}
+
+/**
+ * PayPayアプリからコピーした文章中（「https://qr.paypay.ne.jp/...」を含む文面）から
+ * 安全なPayPay公式ドメイン（`https://*.paypay.ne.jp` / `https://paypay.ne.jp`）のURLのみを抽出・検証する。
+ */
+export function sanitizePayPayLinkUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  const urlMatch = trimmed.match(/https:\/\/[^\s\u3000"'<>]+/i);
+  const candidate = (urlMatch ? urlMatch[0] : trimmed).replace(/[。、．，）)]+$/, "");
+  if (/[\u0000-\u001F\u007F]/.test(candidate)) return "";
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:") return "";
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "paypay.ne.jp" && !host.endsWith(".paypay.ne.jp")) {
+      return "";
+    }
+    return parsed.toString().slice(0, 500);
+  } catch {
+    return "";
+  }
+}
+
+export function validatePayPayLinkUrlInput(
+  raw: unknown
+): { ok: true; url: string } | { ok: false; error: string } {
+  if (raw == null || typeof raw !== "string") {
+    return { ok: true, url: "" };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, url: "" };
+  }
+  const clean = sanitizePayPayLinkUrl(trimmed);
+  if (!clean) {
+    return {
+      ok: false,
+      error:
+        "PayPay公式のリンクURL（https://qr.paypay.ne.jp/... など）を入力してください",
+    };
+  }
+  return { ok: true, url: clean };
+}
+
+function sanitizeSafeQrImagePath(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F\\]/.test(trimmed) || trimmed.includes("..")) {
+    return "";
+  }
+  if (
+    trimmed.startsWith("/api/images/special-events/") &&
+    !trimmed.includes("?") &&
+    !trimmed.includes("#")
+  ) {
+    return trimmed.slice(0, 300);
+  }
+  if (trimmed === "/liff-logo.png") {
+    return trimmed;
+  }
+  return "";
+}
+
+export function sanitizeSpecialEventPaymentConfig(
+  raw: unknown
+): SpecialEventPaymentConfig {
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        obj = null;
+      }
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  if (!obj) {
+    return {
+      ...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+      allowedMethods: [...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG.allowedMethods],
+    };
+  }
+
+  const rawMethods = Array.isArray(obj.allowedMethods) ? obj.allowedMethods : [];
+  const methodSet = new Set<SpecialEventPaymentMethod>();
+  const methods: SpecialEventPaymentMethod[] = [];
+  for (const m of rawMethods) {
+    if (
+      typeof m === "string" &&
+      SPECIAL_EVENT_PAYMENT_METHODS.some((spec) => spec.id === m)
+    ) {
+      const typed = m as SpecialEventPaymentMethod;
+      if (!methodSet.has(typed)) {
+        methodSet.add(typed);
+        methods.push(typed);
+      }
+    }
+  }
+
+  const paypayEnabled =
+    typeof obj.paypayEnabled === "boolean"
+      ? obj.paypayEnabled
+      : methodSet.has("paypay");
+
+  let syncedMethods = methods.filter((m) => paypayEnabled || m !== "paypay");
+  if (paypayEnabled && !syncedMethods.includes("paypay")) {
+    syncedMethods = ["paypay", ...syncedMethods];
+  }
+  if (syncedMethods.length === 0) {
+    syncedMethods = ["cash"];
+  }
+
+  const rawBaseFee = Number(obj.surveyBaseFeeAmount);
+  const surveyBaseFeeAmount = Number.isFinite(rawBaseFee)
+    ? Math.max(0, Math.min(1_000_000, Math.round(rawBaseFee)))
+    : 0;
+
+  const paypayId = sanitizePayPayId(obj.paypayId);
+  const paypayDisplayName =
+    typeof obj.paypayDisplayName === "string"
+      ? obj.paypayDisplayName.trim().slice(0, 60)
+      : "";
+  const paypayLinkUrl = sanitizePayPayLinkUrl(obj.paypayLinkUrl);
+  const paypayQrImageUrl = sanitizeSafeQrImagePath(obj.paypayQrImageUrl);
+  const paymentGuide =
+    typeof obj.paymentGuide === "string"
+      ? obj.paymentGuide.trim().slice(0, 1000)
+      : "";
+  const rawDueDate =
+    typeof obj.paymentDueDate === "string" ? obj.paymentDueDate.trim() : "";
+  const paymentDueDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDueDate)
+    ? rawDueDate
+    : null;
+
+  return {
+    allowedMethods: syncedMethods,
+    surveyBaseFeeAmount,
+    paypayEnabled,
+    paypayId,
+    paypayDisplayName,
+    paypayLinkUrl,
+    paypayQrImageUrl,
+    paymentGuide,
+    paymentDueDate,
+  };
+}
+
+export function hasPayPayDestinationConfigured(
+  cfg: SpecialEventPaymentConfig | null | undefined
+): boolean {
+  if (!cfg || !cfg.paypayEnabled) return false;
+  return Boolean(cfg.paypayId || cfg.paypayLinkUrl || cfg.paypayQrImageUrl);
+}
+
+export function buildPayPayTransferMemoSuggestion(params: {
+  eventTitle: string;
+  householdLabel: string;
+}): string {
+  const cleanTitle = params.eventTitle.replace(/\s+/g, " ").trim().slice(0, 18);
+  const cleanHousehold = params.householdLabel.replace(/\s+/g, "").trim().slice(0, 18);
+  return `${cleanTitle} ${cleanHousehold}`.trim().slice(0, 40);
+}
+
 export interface SpecialEventCandidateDate {
   id: string;
   dateStr: string; // YYYY-MM-DD
@@ -569,6 +850,8 @@ export interface SpecialEventQuestion {
   title: string;
   type: SpecialEventQuestionType;
   options: string[];
+  /** 単一・複数選択で選択時に加算する集金額（円・キーは選択肢文字列） */
+  optionFees?: Record<string, number>;
   /** 単一選択で選んだときに自由記載（テキスト入力）欄を表示する選択肢一覧 */
   freeTextOptions?: string[];
   /** 自由記載欄のプレースホルダー（任意） */
@@ -744,6 +1027,7 @@ export interface SpecialEventQuickTemplate {
   allowCompanions: boolean;
   useFeeCalculation: boolean;
   feeTiers: SpecialEventFeeTier[];
+  paymentConfig?: Partial<SpecialEventPaymentConfig>;
   questions: SpecialEventQuestion[];
 }
 
@@ -978,6 +1262,50 @@ export const SPECIAL_EVENT_TEMPLATES: readonly SpecialEventQuickTemplate[] = [
       },
     ],
   },
+  {
+    id: "survey_goods_paypay",
+    label: "🧢 用品・グッズ注文（集金・PayPay対応）",
+    description: "選んだ品目・サイズに応じた自動金額計算＋PayPay送金案内付き",
+    titlePlaceholder: "チームTシャツ・帽子 申込アンケート",
+    category: "survey",
+    mode: "survey",
+    responseUnit: "player",
+    startTime: "",
+    endTime: "",
+    includeStaff: false,
+    includePlayers: true,
+    allowCompanions: false,
+    useFeeCalculation: true,
+    feeTiers: [],
+    paymentConfig: {
+      paypayEnabled: true,
+      allowedMethods: ["paypay", "cash"],
+      surveyBaseFeeAmount: 0,
+      paymentGuide:
+        "注文確定後、表示された金額をPayPay送金または現金にてお支払いいただき「支払済を申告」をタップしてください。",
+    },
+    questions: [
+      {
+        id: "q_tshirt_order",
+        title: "チームTシャツのご希望サイズ（1枚 2,500円）",
+        type: "single",
+        options: ["140", "150", "160", "S", "M", "L", "購入しない"],
+        optionFees: {
+          "140": 2500,
+          "150": 2500,
+          "160": 2500,
+          S: 2500,
+          M: 2500,
+          L: 2500,
+        },
+        required: true,
+      },
+      {
+        id: "q_opinion",
+        ...SURVEY_QUESTION_PRESETS[7].question,
+      },
+    ],
+  },
 ] as const;
 
 export interface SpecialEventMemberAttendance {
@@ -1040,6 +1368,13 @@ export interface HouseholdResponseView {
   surveyAnswers: SpecialEventSurveyAnswers;
   comment: string;
   feePaid: boolean;
+  paymentStatus: SpecialEventPaymentStatus;
+  paymentMethod: SpecialEventPaymentMethod | null;
+  payerNote: string;
+  paymentReportedAtIso: string | null;
+  paymentReportedByName: string | null;
+  paymentConfirmedAtIso: string | null;
+  paymentConfirmedByName: string | null;
   presentMemberCount: number;
   companionCount: number;
   totalHeadcount: number;
@@ -1118,6 +1453,12 @@ export interface SpecialEventAggregateSummary {
   paidFeeTotal: number;
   paidHouseholdCount: number;
   unpaidAttendingHouseholdCount: number;
+  reportedFeeTotal: number;
+  reportedHouseholdCount: number;
+  paypayReportedOrPaidCount: number;
+  paypayConfirmedTotal: number;
+  cashConfirmedTotal: number;
+  otherConfirmedTotal: number;
   tierTotals: SpecialEventTierTotalItem[];
   candidateSummaries: CandidateDateVoteSummary[];
   questionSummaries: SurveyQuestionAnswerSummary[];
@@ -1156,6 +1497,7 @@ export interface SpecialEventDetailItem {
   allowCompanions: boolean;
   useFeeCalculation: boolean;
   feeTiers: SpecialEventFeeTier[];
+  paymentConfig?: SpecialEventPaymentConfig;
   candidateDates: SpecialEventCandidateDate[];
   questions: SpecialEventQuestion[];
   resultsVisibility: SpecialEventResultsVisibility;
@@ -1218,6 +1560,12 @@ export function redactSpecialEventForNonViewer(
       paidFeeTotal: 0,
       paidHouseholdCount: 0,
       unpaidAttendingHouseholdCount: 0,
+      reportedFeeTotal: 0,
+      reportedHouseholdCount: 0,
+      paypayReportedOrPaidCount: 0,
+      paypayConfirmedTotal: 0,
+      cashConfirmedTotal: 0,
+      otherConfirmedTotal: 0,
       tierTotals: [],
       candidateSummaries: item.summary.candidateSummaries.map((cs) => ({
         ...cs,
@@ -1296,6 +1644,8 @@ export interface HubSpecialEventSummary {
   myHeadcount: number;
   myFeeAmount: number;
   useFeeCalculation: boolean;
+  paypayEnabled?: boolean;
+  myPaymentStatus?: SpecialEventPaymentStatus;
 }
 
 export type SpecialEventDisplayBlock =
@@ -1742,11 +2092,33 @@ export function normalizeSurveyQuestions(
     const freeTextRequired =
       freeTextOptions.length > 0 ? Boolean(rec.freeTextRequired) : undefined;
 
+    const optionFees: Record<string, number> = {};
+    if (
+      (type === "single" || type === "multiple") &&
+      rec.optionFees &&
+      typeof rec.optionFees === "object" &&
+      !Array.isArray(rec.optionFees)
+    ) {
+      for (const [k, rawAmt] of Object.entries(
+        rec.optionFees as Record<string, unknown>
+      )) {
+        const cleanKey = k.trim().slice(0, 80);
+        if (!cleanKey || !options.includes(cleanKey)) continue;
+        const num = Number(rawAmt);
+        if (!Number.isFinite(num)) continue;
+        const rounded = Math.round(num);
+        if (rounded >= 1 && rounded <= 1_000_000) {
+          optionFees[cleanKey] = rounded;
+        }
+      }
+    }
+
     out.push({
       id,
       title,
       type,
       options: type === "text" ? [] : options,
+      ...(Object.keys(optionFees).length > 0 ? { optionFees } : {}),
       ...(freeTextOptions.length > 0 ? { freeTextOptions } : {}),
       ...(freeTextPlaceholder ? { freeTextPlaceholder } : {}),
       ...(freeTextRequired ? { freeTextRequired } : {}),
@@ -2881,9 +3253,61 @@ export interface RawSpecialEventResponseRow {
   surveyAnswersJson: string | null;
   comment: string | null;
   feePaid: boolean | number | null;
+  paymentStatus?: string | null;
+  paymentMethod?: string | null;
+  payerNote?: string | null;
+  paymentReportedAt?: Date | number | string | null;
+  paymentReportedByName?: string | null;
+  paymentConfirmedAt?: Date | number | string | null;
+  paymentConfirmedByName?: string | null;
   updatedByUserId: string | null;
   updatedByName: string | null;
   updatedAt: Date | number | string | null;
+}
+
+function parseOptionalTimestampToIso(
+  raw: Date | number | string | null | undefined
+): string | null {
+  if (raw == null) return null;
+  const dt =
+    raw instanceof Date
+      ? raw
+      : typeof raw === "number"
+      ? new Date(raw < 1e12 ? raw * 1000 : raw)
+      : new Date(raw);
+  return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+}
+
+export function computeSurveyOptionFeeBreakdown(
+  questions: readonly SpecialEventQuestion[],
+  surveyAnswers: SpecialEventSurveyAnswers
+): HouseholdResponseView["tierBreakdown"] {
+  const items: HouseholdResponseView["tierBreakdown"] = [];
+  for (const q of questions) {
+    if ((q.type !== "single" && q.type !== "multiple") || !q.optionFees) {
+      continue;
+    }
+    const ans = surveyAnswers[q.id];
+    if (!ans) continue;
+    const rawSelected = Array.isArray(ans) ? ans : [ans];
+    const seen = new Set<string>();
+    for (const opt of rawSelected) {
+      if (!opt || seen.has(opt)) continue;
+      seen.add(opt);
+      const rawFee = Number(q.optionFees[opt] ?? 0);
+      if (Number.isFinite(rawFee) && rawFee > 0) {
+        const unitAmount = Math.round(rawFee);
+        items.push({
+          tierId: `opt:${q.id}:${opt}`,
+          label: `${q.title}: ${opt}`,
+          unitAmount,
+          count: 1,
+          subtotal: unitAmount,
+        });
+      }
+    }
+  }
+  return items;
 }
 
 function resolveDefaultTierIdForMember(
@@ -2907,6 +3331,8 @@ export function computeHouseholdResponseView(params: {
   allowCompanions: boolean;
   useFeeCalculation: boolean;
   feeTiers: readonly SpecialEventFeeTier[];
+  questions?: readonly SpecialEventQuestion[];
+  paymentConfig?: SpecialEventPaymentConfig;
 }): HouseholdResponseView {
   const {
     unit,
@@ -2916,6 +3342,8 @@ export function computeHouseholdResponseView(params: {
     allowCompanions,
     useFeeCalculation,
     feeTiers,
+    questions = [],
+    paymentConfig,
   } = params;
 
   const tierMap = new Map(feeTiers.map((t) => [t.id, t]));
@@ -2971,8 +3399,23 @@ export function computeHouseholdResponseView(params: {
     ? normalizeSurveyAnswersMap(responseRow.surveyAnswersJson)
     : {};
   const comment = (responseRow?.comment || "").trim();
-  const feePaid =
-    responseRow?.feePaid === true || responseRow?.feePaid === 1;
+  const paymentStatus = normalizeSpecialEventPaymentStatus(
+    responseRow?.paymentStatus,
+    responseRow?.feePaid
+  );
+  const feePaid = paymentStatus === "confirmed";
+  const paymentMethod = responseRow?.paymentMethod
+    ? normalizeSpecialEventPaymentMethod(responseRow.paymentMethod)
+    : null;
+  const payerNote = (responseRow?.payerNote || "").trim();
+  const paymentReportedAtIso = parseOptionalTimestampToIso(
+    responseRow?.paymentReportedAt
+  );
+  const paymentReportedByName = responseRow?.paymentReportedByName || null;
+  const paymentConfirmedAtIso = parseOptionalTimestampToIso(
+    responseRow?.paymentConfirmedAt
+  );
+  const paymentConfirmedByName = responseRow?.paymentConfirmedByName || null;
 
   const hasResponded = Boolean(responseRow);
   const presentMembers = memberEntries.filter((m) => m.status === "present");
@@ -3049,22 +3492,43 @@ export function computeHouseholdResponseView(params: {
     });
   }
 
-  let updatedAtIso: string | null = null;
-  if (responseRow?.updatedAt != null) {
-    const dt =
-      responseRow.updatedAt instanceof Date
-        ? responseRow.updatedAt
-        : typeof responseRow.updatedAt === "number"
-        ? new Date(
-            responseRow.updatedAt < 1e12
-              ? responseRow.updatedAt * 1000
-              : responseRow.updatedAt
-          )
-        : new Date(responseRow.updatedAt);
-    if (!Number.isNaN(dt.getTime())) {
-      updatedAtIso = dt.toISOString();
+  if (useFeeCalculation) {
+    if (mode === "survey" && hasResponded) {
+      const baseFee = Math.max(
+        0,
+        Math.round(paymentConfig?.surveyBaseFeeAmount || 0)
+      );
+      if (baseFee > 0) {
+        totalFeeAmount += baseFee;
+        tierBreakdown.push({
+          tierId: "survey_base",
+          label: "基本金額",
+          unitAmount: baseFee,
+          count: 1,
+          subtotal: baseFee,
+        });
+      }
+      const optionItems = computeSurveyOptionFeeBreakdown(
+        questions,
+        surveyAnswers
+      );
+      for (const item of optionItems) {
+        totalFeeAmount += item.subtotal;
+        tierBreakdown.push(item);
+      }
+    } else if (mode === "rsvp" && overallState === "attending") {
+      const optionItems = computeSurveyOptionFeeBreakdown(
+        questions,
+        surveyAnswers
+      );
+      for (const item of optionItems) {
+        totalFeeAmount += item.subtotal;
+        tierBreakdown.push(item);
+      }
     }
   }
+
+  const updatedAtIso = parseOptionalTimestampToIso(responseRow?.updatedAt);
 
   const presentMemberCount = mode === "rsvp" ? presentMembers.length : 0;
   const companionCount = mode === "rsvp" ? effectiveCompanions.length : 0;
@@ -3088,6 +3552,13 @@ export function computeHouseholdResponseView(params: {
     surveyAnswers,
     comment,
     feePaid,
+    paymentStatus,
+    paymentMethod,
+    payerNote,
+    paymentReportedAtIso,
+    paymentReportedByName,
+    paymentConfirmedAtIso,
+    paymentConfirmedByName,
     presentMemberCount,
     companionCount,
     totalHeadcount: presentMemberCount + companionCount,
@@ -3117,6 +3588,7 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
   feeTiers: readonly SpecialEventFeeTier[];
   candidateDates: readonly SpecialEventCandidateDate[];
   questions: readonly SpecialEventQuestion[];
+  paymentConfig?: SpecialEventPaymentConfig;
 }): {
   households: HouseholdResponseView[];
   summary: SpecialEventAggregateSummary;
@@ -3134,6 +3606,7 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
     feeTiers,
     candidateDates,
     questions,
+    paymentConfig,
   } = params;
 
   const excludedStaffKeySet = new Set(excludedStaffHouseholdKeys || []);
@@ -3193,6 +3666,8 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
         allowCompanions,
         useFeeCalculation,
         feeTiers,
+        questions,
+        paymentConfig,
       })
     );
   }
@@ -3245,6 +3720,8 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
         allowCompanions,
         useFeeCalculation,
         feeTiers,
+        questions,
+        paymentConfig,
       })
     );
   }
@@ -3264,6 +3741,12 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
   let paidFeeTotal = 0;
   let paidHouseholdCount = 0;
   let unpaidAttendingHouseholdCount = 0;
+  let reportedFeeTotal = 0;
+  let reportedHouseholdCount = 0;
+  let paypayReportedOrPaidCount = 0;
+  let paypayConfirmedTotal = 0;
+  let cashConfirmedTotal = 0;
+  let otherConfirmedTotal = 0;
 
   const tierMemberCounts = new Map<string, number>();
   const tierCompanionCounts = new Map<string, number>();
@@ -3289,15 +3772,37 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
     companionCount += hh.companionCount;
     expectedFeeTotal += hh.totalFeeAmount;
 
-    if (hh.overallState === "attending" && hh.totalFeeAmount > 0) {
-      if (hh.feePaid) {
+    const isPayableRow =
+      mode === "survey" ? hh.hasResponded : hh.overallState === "attending";
+
+    if (isPayableRow && hh.totalFeeAmount > 0) {
+      if (hh.paymentStatus === "confirmed") {
         paidHouseholdCount++;
         paidFeeTotal += hh.totalFeeAmount;
+        if (hh.paymentMethod === "paypay") {
+          paypayConfirmedTotal += hh.totalFeeAmount;
+        } else if (hh.paymentMethod === "cash") {
+          cashConfirmedTotal += hh.totalFeeAmount;
+        } else {
+          otherConfirmedTotal += hh.totalFeeAmount;
+        }
+      } else if (hh.paymentStatus === "reported") {
+        reportedHouseholdCount++;
+        reportedFeeTotal += hh.totalFeeAmount;
+        unpaidAttendingHouseholdCount++;
       } else {
         unpaidAttendingHouseholdCount++;
       }
     } else if (hh.overallState === "attending" && hh.feePaid) {
       paidHouseholdCount++;
+    }
+
+    if (
+      isPayableRow &&
+      hh.paymentMethod === "paypay" &&
+      (hh.paymentStatus === "reported" || hh.paymentStatus === "confirmed")
+    ) {
+      paypayReportedOrPaidCount++;
     }
 
     if (mode === "rsvp" && hh.overallState === "attending") {
@@ -3503,6 +4008,12 @@ export function buildSpecialEventHouseholdsAndSummary(params: {
       paidFeeTotal,
       paidHouseholdCount,
       unpaidAttendingHouseholdCount,
+      reportedFeeTotal,
+      reportedHouseholdCount,
+      paypayReportedOrPaidCount,
+      paypayConfirmedTotal,
+      cashConfirmedTotal,
+      otherConfirmedTotal,
       tierTotals,
       candidateSummaries,
       questionSummaries,
@@ -3644,17 +4155,69 @@ export function buildSpecialEventAnnouncementLineText(params: {
     lines.push(`⏰ 最終回答期限: ${announceFinalLabel} まで`);
   }
 
-  if (event.mode === "rsvp" && event.useFeeCalculation) {
-    const activeTiers = event.feeTiers.filter((t) => t.enabled);
-    if (activeTiers.length > 0) {
+  if (event.useFeeCalculation && (event.mode === "rsvp" || event.mode === "survey")) {
+    const activeTiers =
+      event.mode === "rsvp" ? event.feeTiers.filter((t) => t.enabled) : [];
+    const baseFee =
+      event.mode === "survey"
+        ? Math.max(0, Math.round(event.paymentConfig?.surveyBaseFeeAmount || 0))
+        : 0;
+    const optionFeeLines: string[] = [];
+    for (const q of event.questions) {
+      if (!q.optionFees) continue;
+      for (const opt of q.options) {
+        const amt = Number(q.optionFees[opt] ?? 0);
+        if (Number.isFinite(amt) && amt > 0) {
+          optionFeeLines.push(
+            `・${q.title}（${opt}）: ${Math.round(amt).toLocaleString()}円`
+          );
+        }
+      }
+    }
+
+    if (activeTiers.length > 0 || baseFee > 0 || optionFeeLines.length > 0) {
       lines.push("");
-      lines.push("💰 会費（区分別）");
+      lines.push(event.mode === "survey" ? "💰 集金について" : "💰 会費（区分別）");
       for (const t of activeTiers) {
         lines.push(
           `・${t.label}: ${
             t.amount === 0 ? "無料" : `${t.amount.toLocaleString()}円`
           }`
         );
+      }
+      if (baseFee > 0) {
+        lines.push(`・基本金額: ${baseFee.toLocaleString()}円`);
+      }
+      for (const optLine of optionFeeLines) {
+        lines.push(optLine);
+      }
+    }
+
+    const pCfg = event.paymentConfig;
+    if (pCfg) {
+      const methodText = pCfg.allowedMethods
+        .map((m) => getSpecialEventPaymentMethodMeta(m).label)
+        .join("・");
+      if (methodText) {
+        lines.push(`💳 支払方法: ${methodText}`);
+      }
+      if (pCfg.paymentDueDate) {
+        lines.push(
+          `🗓️ 支払期限: ${
+            formatDateKeyToJaLabel(pCfg.paymentDueDate) || pCfg.paymentDueDate
+          } まで`
+        );
+      }
+      if (pCfg.paypayEnabled) {
+        const ppTarget = pCfg.paypayDisplayName
+          ? `（受取先: ${pCfg.paypayDisplayName}）`
+          : "";
+        lines.push(
+          `📱 PayPay送金に対応しています${ppTarget} — 回答後に画面から送金・支払申告できます`
+        );
+      }
+      if (pCfg.paymentGuide) {
+        lines.push(`💬 お支払い案内: ${pCfg.paymentGuide}`);
       }
     }
   }
@@ -3818,6 +4381,15 @@ export function buildSpecialEventSummaryLineText(params: {
     );
     lines.push(`${unitMeta.icon} 回答単位: ${unitMeta.label}`);
     appendSummaryDeadlineLine();
+    if (event.useFeeCalculation) {
+      const reportedPart =
+        summary.reportedFeeTotal > 0
+          ? ` / 申告済確認待: ${summary.reportedFeeTotal.toLocaleString()}円`
+          : "";
+      lines.push(
+        `💰 集金予定総額: ${summary.expectedFeeTotal.toLocaleString()}円（受領済: ${summary.paidFeeTotal.toLocaleString()}円${reportedPart}）`
+      );
+    }
   } else if (event.mode === "date_poll") {
     lines.push(
       `📊 回答状況: ${summary.respondedHouseholdCount}/${summary.activeTargetHouseholdCount} 世帯回答済`
@@ -3874,8 +4446,12 @@ export function buildSpecialEventSummaryLineText(params: {
     }
 
     if (event.useFeeCalculation) {
+      const reportedPart =
+        summary.reportedFeeTotal > 0
+          ? ` / 申告済確認待: ${summary.reportedFeeTotal.toLocaleString()}円`
+          : "";
       lines.push(
-        `💰 会費合計予定額: ${summary.expectedFeeTotal.toLocaleString()}円（集金済: ${summary.paidFeeTotal.toLocaleString()}円）`
+        `💰 会費合計予定額: ${summary.expectedFeeTotal.toLocaleString()}円（集金済: ${summary.paidFeeTotal.toLocaleString()}円${reportedPart}）`
       );
     }
   }
@@ -3933,8 +4509,18 @@ export function buildSpecialEventSummaryLineText(params: {
             return str ? `${q.title}:${str}` : "";
           })
           .filter(Boolean);
+        const feeText =
+          event.useFeeCalculation && hh.totalFeeAmount > 0
+            ? ` / ${hh.totalFeeAmount.toLocaleString()}円${
+                hh.paymentStatus === "confirmed"
+                  ? "[済]"
+                  : hh.paymentStatus === "reported"
+                  ? "[申告済]"
+                  : "[未]"
+              }`
+            : "";
         lines.push(
-          `・${hh.householdLabel}: ${ansParts.join(" ／ ") || "回答済"}${
+          `・${hh.householdLabel}: ${ansParts.join(" ／ ") || "回答済"}${feeText}${
             hh.comment ? `（${hh.comment}）` : ""
           }`
         );
@@ -3958,7 +4544,11 @@ export function buildSpecialEventSummaryLineText(params: {
         ];
         const feeText = event.useFeeCalculation
           ? ` / ${hh.totalFeeAmount.toLocaleString()}円${
-              hh.feePaid ? "[済]" : ""
+              hh.paymentStatus === "confirmed"
+                ? "[済]"
+                : hh.paymentStatus === "reported"
+                ? "[申告済]"
+                : ""
             }`
           : "";
         lines.push(
@@ -3997,6 +4587,9 @@ export function buildSpecialEventCsvContent(
       ...(isIndividual ? ["区分"] : []),
       "回答状態",
       ...questionHeaders,
+      ...(event.useFeeCalculation
+        ? ["集金額(円)", "集金状況", "支払方法", "支払メモ"]
+        : []),
       "連絡メモ",
     ];
     const rows: string[][] = [headerRow.map(escapeCsvCell)];
@@ -4016,11 +4609,28 @@ export function buildSpecialEventCsvContent(
       const qCells = event.questions.map((q) =>
         formatSurveyQuestionAnswerDisplay(q, hh.surveyAnswers)
       );
+      const feeCells: Array<string | number> = event.useFeeCalculation
+        ? [
+            hh.hasResponded ? hh.totalFeeAmount : 0,
+            !hh.hasResponded || hh.totalFeeAmount === 0
+              ? "-"
+              : hh.paymentStatus === "confirmed"
+              ? "集金済"
+              : hh.paymentStatus === "reported"
+              ? "申告済(確認待)"
+              : "未集金",
+            hh.hasResponded && hh.paymentMethod
+              ? getSpecialEventPaymentMethodMeta(hh.paymentMethod).shortLabel
+              : "",
+            hh.hasResponded ? hh.payerNote || "" : "",
+          ]
+        : [];
       const row: Array<string | number> = [
         hh.householdLabel,
         ...(isIndividual ? [roleLabel] : []),
         stateLabel,
         ...qCells,
+        ...feeCells,
         hh.comment,
       ];
       rows.push(row.map(escapeCsvCell));
@@ -4039,7 +4649,9 @@ export function buildSpecialEventCsvContent(
     "兄弟・同伴家族",
     "合計人数",
     ...tierHeaders,
-    ...(event.useFeeCalculation ? ["会費合計(円)", "集金状況"] : []),
+    ...(event.useFeeCalculation
+      ? ["会費合計(円)", "集金状況", "支払方法", "支払メモ"]
+      : []),
     ...questionHeaders,
     "連絡メモ",
   ];
@@ -4094,10 +4706,16 @@ export function buildSpecialEventCsvContent(
         ? [
             hh.totalFeeAmount,
             hh.overallState === "attending"
-              ? hh.feePaid
+              ? hh.paymentStatus === "confirmed"
                 ? "集金済"
+                : hh.paymentStatus === "reported"
+                ? "申告済(確認待)"
                 : "未集金"
               : "-",
+            hh.overallState === "attending" && hh.paymentMethod
+              ? getSpecialEventPaymentMethodMeta(hh.paymentMethod).shortLabel
+              : "",
+            hh.overallState === "attending" ? hh.payerNote || "" : "",
           ]
         : []),
       ...qCells,
@@ -4221,6 +4839,18 @@ export function buildDemoSpecialEventsBundle(): {
   ];
 
   const partyTiers = DEFAULT_SPECIAL_EVENT_FEE_TIERS.map((t) => ({ ...t }));
+  const partyPaymentConfig: SpecialEventPaymentConfig = {
+    allowedMethods: ["paypay", "cash"],
+    surveyBaseFeeAmount: 0,
+    paypayEnabled: true,
+    paypayId: "iscore_demo_pay",
+    paypayDisplayName: "会計 山田",
+    paypayLinkUrl: "https://qr.paypay.ne.jp/p2p01_demo_iscore",
+    paypayQrImageUrl: "",
+    paymentGuide:
+      "PayPay送金の場合はメッセージに世帯名（例：山田家）を添えてご送金後、「支払済を申告」をタップしてください。",
+    paymentDueDate: "2026-12-15",
+  };
   const partyQuestions: SpecialEventQuestion[] = [
     {
       id: "q_drink",
@@ -4290,7 +4920,10 @@ export function buildDemoSpecialEventsBundle(): {
         q_allergy: "妹（陽菜）：エビアレルギーあり",
       }),
       comment: "家族5名で参加します！よろしくお願いいたします。",
-      feePaid: true,
+      feePaid: false,
+      paymentStatus: "unpaid",
+      paymentMethod: null,
+      payerNote: null,
       updatedByUserId: "demo-user",
       updatedByName: "山田 母",
       updatedAt: "2026-11-20T10:00:00.000Z",
@@ -4333,6 +4966,11 @@ export function buildDemoSpecialEventsBundle(): {
       }),
       comment: "車で行くためソフトドリンクでお願いします。",
       feePaid: false,
+      paymentStatus: "reported",
+      paymentMethod: "paypay",
+      payerNote: "佐藤母でPayPay送金しました",
+      paymentReportedAt: "2026-11-20T12:30:00.000Z",
+      paymentReportedByName: "佐藤 母",
       updatedByUserId: "demo-user-2",
       updatedByName: "佐藤 母",
       updatedAt: "2026-11-20T12:00:00.000Z",
@@ -4360,6 +4998,11 @@ export function buildDemoSpecialEventsBundle(): {
       }),
       comment: "1年間お疲れ様でした！楽しみにしています。",
       feePaid: true,
+      paymentStatus: "confirmed",
+      paymentMethod: "cash",
+      payerNote: null,
+      paymentConfirmedAt: "2026-11-20T09:10:00.000Z",
+      paymentConfirmedByName: "父母会 幹事",
       updatedByUserId: "demo-coach",
       updatedByName: "高橋 監督",
       updatedAt: "2026-11-20T09:00:00.000Z",
@@ -4376,6 +5019,7 @@ export function buildDemoSpecialEventsBundle(): {
     feeTiers: partyTiers,
     candidateDates: [],
     questions: partyQuestions,
+    paymentConfig: partyPaymentConfig,
   });
 
   const partyMyResp =
@@ -4415,6 +5059,7 @@ export function buildDemoSpecialEventsBundle(): {
     allowCompanions: true,
     useFeeCalculation: true,
     feeTiers: partyTiers,
+    paymentConfig: partyPaymentConfig,
     candidateDates: [],
     questions: partyQuestions,
     resultsVisibility: "all",
@@ -4553,6 +5198,10 @@ export function buildDemoSpecialEventsBundle(): {
     allowCompanions: true,
     useFeeCalculation: true,
     feeTiers: SPECIAL_EVENT_TEMPLATES[1].feeTiers.map((t) => ({ ...t })),
+    paymentConfig: {
+      ...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+      allowedMethods: ["cash"],
+    },
     candidateDates: pollCandidates,
     questions: pollQuestions,
     resultsVisibility: "all",
@@ -4655,6 +5304,10 @@ export function buildDemoSpecialEventsBundle(): {
     allowCompanions: false,
     useFeeCalculation: false,
     feeTiers: [],
+    paymentConfig: {
+      ...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+      allowedMethods: [...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG.allowedMethods],
+    },
     candidateDates: [],
     questions: survey1Questions,
     resultsVisibility: "selected_members",
@@ -4787,6 +5440,10 @@ export function buildDemoSpecialEventsBundle(): {
     allowCompanions: false,
     useFeeCalculation: false,
     feeTiers: [],
+    paymentConfig: {
+      ...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+      allowedMethods: [...DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG.allowedMethods],
+    },
     candidateDates: [],
     questions: survey2Questions,
     resultsVisibility: "managers_only",
@@ -4951,5 +5608,9 @@ export function toHubSpecialEventSummary(
     myHeadcount: my?.totalHeadcount || 0,
     myFeeAmount: my?.totalFeeAmount || 0,
     useFeeCalculation: ev.useFeeCalculation,
+    paypayEnabled: Boolean(
+      ev.useFeeCalculation && ev.paymentConfig?.paypayEnabled
+    ),
+    myPaymentStatus: my?.paymentStatus ?? "unpaid",
   };
 }

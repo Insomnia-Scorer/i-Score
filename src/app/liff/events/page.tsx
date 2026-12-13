@@ -72,15 +72,21 @@ import {
   getSpecialEventResponseUnitMeta,
   getSpecialEventResultsVisibilityMeta,
   groupSpecialEventsForDisplay,
+  hasPayPayDestinationConfigured,
   resolveHouseholdSortKana,
   resolveSpecialEventPublishState,
+  sanitizeSpecialEventPaymentConfig,
   type RawSpecialEventResponseRow,
   type SpecialEventDetailItem,
   type SpecialEventMode,
+  type SpecialEventPaymentConfig,
+  type SpecialEventPaymentMethod,
+  type SpecialEventPaymentStatus,
   type SpecialEventResponseUnit,
   type SpecialEventViewerCandidate,
   type TeamHouseholdUnit,
 } from "@/lib/liff/special-events-schema";
+import { SpecialEventPayPayPanel } from "@/components/liff/SpecialEventPayPayPanel";
 import type {
   SubmitHouseholdResponsePayload,
   UpsertSpecialEventPayload,
@@ -267,9 +273,16 @@ function buildDemoUnitsForMode(
 
 function rebuildClientEventFromHouseholds(
   ev: SpecialEventDetailItem,
-  nextResponseRow: RawSpecialEventResponseRow,
+  nextResponseRows:
+    | RawSpecialEventResponseRow
+    | ReadonlyArray<RawSpecialEventResponseRow>,
   myHouseholdKey: string | null
 ): SpecialEventDetailItem {
+  const overrideRows = Array.isArray(nextResponseRows)
+    ? nextResponseRows
+    : [nextResponseRows];
+  const overrideKeySet = new Set(overrideRows.map((r) => r.householdKey));
+
   const units: TeamHouseholdUnit[] = ev.households.map((hh) => ({
     householdKey: hh.householdKey,
     householdLabel: hh.householdLabel,
@@ -287,7 +300,7 @@ function rebuildClientEventFromHouseholds(
 
   const existingRows: RawSpecialEventResponseRow[] = ev.households
     .filter(
-      (hh) => hh.hasResponded && hh.householdKey !== nextResponseRow.householdKey
+      (hh) => hh.hasResponded && !overrideKeySet.has(hh.householdKey)
     )
     .map((hh) => ({
       id: hh.responseId || `resp_${hh.householdKey}`,
@@ -300,6 +313,13 @@ function rebuildClientEventFromHouseholds(
       surveyAnswersJson: JSON.stringify(hh.surveyAnswers),
       comment: hh.comment,
       feePaid: hh.feePaid,
+      paymentStatus: hh.paymentStatus,
+      paymentMethod: hh.paymentMethod,
+      payerNote: hh.payerNote,
+      paymentReportedAt: hh.paymentReportedAtIso,
+      paymentReportedByName: hh.paymentReportedByName,
+      paymentConfirmedAt: hh.paymentConfirmedAtIso,
+      paymentConfirmedByName: hh.paymentConfirmedByName,
       updatedByUserId: null,
       updatedByName: hh.updatedByName,
       updatedAt: hh.updatedAtIso,
@@ -307,7 +327,7 @@ function rebuildClientEventFromHouseholds(
 
   const built = buildSpecialEventHouseholdsAndSummary({
     units,
-    responseRows: [...existingRows, nextResponseRow],
+    responseRows: [...existingRows, ...overrideRows],
     mode: ev.mode,
     includeStaff: ev.includeStaff,
     includePlayers: ev.includePlayers !== false,
@@ -316,6 +336,7 @@ function rebuildClientEventFromHouseholds(
     feeTiers: ev.feeTiers,
     candidateDates: ev.candidateDates,
     questions: ev.questions,
+    paymentConfig: ev.paymentConfig,
   });
 
   const editableKeys =
@@ -417,9 +438,25 @@ function LiffSpecialEventsContent() {
   const [quickUpdatingEventId, setQuickUpdatingEventId] = useState<string | null>(
     null
   );
+  const [reportingPaymentKey, setReportingPaymentKey] = useState<string | null>(
+    null
+  );
+  const [bulkConfirmingEventId, setBulkConfirmingEventId] = useState<
+    string | null
+  >(null);
   const [expandedSurveyMap, setExpandedSurveyMap] = useState<
     Record<string, boolean>
   >({});
+
+  const recentPayPayConfig = useMemo<SpecialEventPaymentConfig | null>(() => {
+    for (const ev of events) {
+      const cfg = sanitizeSpecialEventPaymentConfig(ev.paymentConfig);
+      if (hasPayPayDestinationConfigured(cfg)) {
+        return cfg;
+      }
+    }
+    return null;
+  }, [events]);
 
   // モーダル制御ステート
   const [isEditorOpen, setIsEditorOpen] = useState(false);
@@ -841,10 +878,20 @@ function LiffSpecialEventsContent() {
                   surveyAnswersJson: JSON.stringify(hh.surveyAnswers),
                   comment: hh.comment,
                   feePaid: hh.feePaid,
+                  paymentStatus: hh.paymentStatus,
+                  paymentMethod: hh.paymentMethod,
+                  payerNote: hh.payerNote,
+                  paymentReportedAt: hh.paymentReportedAtIso,
+                  paymentReportedByName: hh.paymentReportedByName,
+                  paymentConfirmedAt: hh.paymentConfirmedAtIso,
+                  paymentConfirmedByName: hh.paymentConfirmedByName,
                   updatedByUserId: null,
                   updatedByName: hh.updatedByName,
                   updatedAt: hh.updatedAtIso,
                 }));
+              const normalizedPaymentCfg = sanitizeSpecialEventPaymentConfig(
+                payload.paymentConfig
+              );
               const rebuilt = buildSpecialEventHouseholdsAndSummary({
                 units: demoUnitsInfo.units,
                 responseRows: existingRows,
@@ -858,6 +905,7 @@ function LiffSpecialEventsContent() {
                 feeTiers: payload.feeTiers,
                 candidateDates: payload.candidateDates,
                 questions: payload.questions,
+                paymentConfig: normalizedPaymentCfg,
               });
               const byKey = new Map(
                 rebuilt.households.map((h) => [h.householdKey, h])
@@ -896,6 +944,7 @@ function LiffSpecialEventsContent() {
               return {
                 ...ev,
                 ...payload,
+                paymentConfig: normalizedPaymentCfg,
                 publishDate: payload.publishDate || null,
                 publishDateLabel: formatDateKeyToJaLabel(payload.publishDate),
                 publishState: demoPubEval.publishState,
@@ -935,6 +984,9 @@ function LiffSpecialEventsContent() {
           );
         } else {
           const newId = json.id || `demo-spev-${Date.now()}`;
+          const normalizedPaymentCfg = sanitizeSpecialEventPaymentConfig(
+            payload.paymentConfig
+          );
           const built = buildSpecialEventHouseholdsAndSummary({
             units: demoUnitsInfo.units,
             responseRows: [],
@@ -948,6 +1000,7 @@ function LiffSpecialEventsContent() {
             feeTiers: payload.feeTiers,
             candidateDates: payload.candidateDates,
             questions: payload.questions,
+            paymentConfig: normalizedPaymentCfg,
           });
           const byKey = new Map(
             built.households.map((h) => [h.householdKey, h])
@@ -983,6 +1036,7 @@ function LiffSpecialEventsContent() {
             id: newId,
             teamId: activeTeamId,
             ...payload,
+            paymentConfig: normalizedPaymentCfg,
             publishDate: payload.publishDate || null,
             publishDateLabel: formatDateKeyToJaLabel(payload.publishDate),
             publishState: demoPubEval.publishState,
@@ -1242,10 +1296,26 @@ function LiffSpecialEventsContent() {
         surveyAnswersJson: JSON.stringify(payload.surveyAnswers),
         comment: payload.comment,
         feePaid: prevHh?.feePaid || false,
+        paymentStatus: prevHh?.paymentStatus || "unpaid",
+        paymentMethod: prevHh?.paymentMethod || null,
+        payerNote: prevHh?.payerNote || "",
+        paymentReportedAt: prevHh?.paymentReportedAtIso || null,
+        paymentReportedByName: prevHh?.paymentReportedByName || null,
+        paymentConfirmedAt: prevHh?.paymentConfirmedAtIso || null,
+        paymentConfirmedByName: prevHh?.paymentConfirmedByName || null,
         updatedByUserId: null,
         updatedByName: activeUserName || "メンバー",
         updatedAt: new Date().toISOString(),
       };
+
+      const optimisticEvent = rebuildClientEventFromHouseholds(
+        respondingEvent,
+        optimisticRow,
+        myHouseholdKey
+      );
+      const updatedHh = optimisticEvent.households.find(
+        (h) => h.householdKey === payload.householdKey
+      );
 
       setEvents((prev) =>
         prev.map((ev) =>
@@ -1257,7 +1327,18 @@ function LiffSpecialEventsContent() {
 
       setRespondingEventId(null);
       setRespondingHouseholdKey(null);
-      toast.success(`${payload.householdLabel}の回答を保存しました！`);
+      if (
+        respondingEvent.useFeeCalculation &&
+        respondingEvent.mode !== "date_poll" &&
+        (updatedHh?.totalFeeAmount || 0) > 0 &&
+        updatedHh?.paymentStatus === "unpaid"
+      ) {
+        toast.success(
+          `${payload.householdLabel}の回答を保存しました。カード内のPayPay/集金パネルから支払い申告できます`
+        );
+      } else {
+        toast.success(`${payload.householdLabel}の回答を保存しました！`);
+      }
 
       if (!json.isDemo && activeTeamId !== "demo-team") {
         await loadEvents(true);
@@ -1270,28 +1351,166 @@ function LiffSpecialEventsContent() {
     }
   };
 
-  // 集金済チェック切替
-  const handleToggleFeePaid = async (
-    eventId: string,
-    householdKey: string,
-    nextPaid: boolean
-  ) => {
+  // 保護者・回答者による支払済申告・取消
+  const handleReportPayment = async (params: {
+    eventId: string;
+    householdKey: string;
+    action: "report" | "cancel";
+    paymentMethod?: SpecialEventPaymentMethod;
+    payerNote?: string;
+  }) => {
+    const submitKey = `${params.eventId}:${params.householdKey}`;
+    setReportingPaymentKey(submitKey);
     try {
       suppressInvalidationReloadUntilRef.current = Date.now() + 3_000;
       const res = await fetch(
-        `/api/liff/special-events/${encodeURIComponent(eventId)}/fee-paid`,
+        `/api/liff/special-events/${encodeURIComponent(
+          params.eventId
+        )}/report-payment`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            teamId: activeTeamId,
+            householdKey: params.householdKey,
+            action: params.action,
+            paymentMethod: params.paymentMethod,
+            payerNote: params.payerNote,
+            reportedByName: activeUserName || undefined,
+          }),
+        }
+      );
+      const parsed = await readJsonResponseSafely<
+        SpecialEventMutationBaseResponse & {
+          paymentStatus?: SpecialEventPaymentStatus;
+          feePaid?: boolean;
+          paymentMethod?: SpecialEventPaymentMethod | null;
+          payerNote?: string;
+          paymentReportedAt?: string | null;
+          paymentReportedByName?: string | null;
+        }
+      >(res);
+      const json = parsed.data;
+      if (!parsed.ok || !json?.success) {
+        toast.error(
+          formatSpecialEventApiFailureMessage(
+            parsed,
+            "支払申告の保存に失敗しました"
+          )
+        );
+        return;
+      }
+
+      const nextStatus: SpecialEventPaymentStatus =
+        json.paymentStatus ||
+        (params.action === "cancel" ? "unpaid" : "reported");
+      const nextMethod: SpecialEventPaymentMethod | null =
+        params.action === "cancel"
+          ? null
+          : json.paymentMethod ?? params.paymentMethod ?? "paypay";
+      const nextNote =
+        params.action === "cancel"
+          ? ""
+          : json.payerNote ?? (params.payerNote || "");
+      const nextReportedAt =
+        params.action === "cancel"
+          ? null
+          : json.paymentReportedAt || new Date().toISOString();
+      const nextReportedBy =
+        params.action === "cancel"
+          ? null
+          : json.paymentReportedByName || activeUserName || "保護者";
+
+      setEvents((prev) =>
+        prev.map((ev) => {
+          if (ev.id !== params.eventId) return ev;
+          const targetHh = ev.households.find(
+            (h) => h.householdKey === params.householdKey
+          );
+          if (!targetHh) return ev;
+          return rebuildClientEventFromHouseholds(
+            ev,
+            {
+              id: targetHh.responseId || `resp_${params.householdKey}`,
+              specialEventId: ev.id,
+              householdKey: params.householdKey,
+              householdLabel: targetHh.householdLabel,
+              memberEntriesJson: JSON.stringify(targetHh.memberEntries),
+              companionsJson: JSON.stringify(targetHh.companions),
+              dateVotesJson: JSON.stringify(targetHh.dateVotes),
+              surveyAnswersJson: JSON.stringify(targetHh.surveyAnswers),
+              comment: targetHh.comment,
+              feePaid: false,
+              paymentStatus: nextStatus,
+              paymentMethod: nextMethod,
+              payerNote: nextNote,
+              paymentReportedAt: nextReportedAt,
+              paymentReportedByName: nextReportedBy,
+              paymentConfirmedAt: null,
+              paymentConfirmedByName: null,
+              updatedByUserId: null,
+              updatedByName: targetHh.updatedByName,
+              updatedAt: new Date().toISOString(),
+            },
+            myHouseholdKey
+          );
+        })
+      );
+
+      toast.success(
+        params.action === "cancel"
+          ? "支払申告を取り消しました"
+          : "支払済を申告しました！"
+      );
+
+      if (!json.isDemo && activeTeamId !== "demo-team") {
+        await loadEvents(true);
+      }
+    } catch (err) {
+      console.error("[SpecialEvents] handleReportPayment failed:", err);
+      toast.error(normalizeClientFetchErrorMessage(err));
+    } finally {
+      setReportingPaymentKey(null);
+    }
+  };
+
+  // 幹事・会計による3状態集金ステータス更新
+  const handleUpdatePaymentStatus = async (params: {
+    eventId: string;
+    householdKey: string;
+    paymentStatus: SpecialEventPaymentStatus;
+    paymentMethod?: SpecialEventPaymentMethod | null;
+  }) => {
+    const nextFeePaid = params.paymentStatus === "confirmed";
+    try {
+      suppressInvalidationReloadUntilRef.current = Date.now() + 3_000;
+      const res = await fetch(
+        `/api/liff/special-events/${encodeURIComponent(
+          params.eventId
+        )}/fee-paid`,
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             teamId: activeTeamId,
-            householdKey,
-            feePaid: nextPaid,
+            householdKey: params.householdKey,
+            feePaid: nextFeePaid,
+            paymentStatus: params.paymentStatus,
+            paymentMethod: params.paymentMethod,
+            confirmedByName: activeUserName || undefined,
           }),
         }
       );
-      const parsed =
-        await readJsonResponseSafely<SpecialEventMutationBaseResponse>(res);
+      const parsed = await readJsonResponseSafely<
+        SpecialEventMutationBaseResponse & {
+          paymentStatus?: SpecialEventPaymentStatus;
+          feePaid?: boolean;
+          paymentMethod?: SpecialEventPaymentMethod | null;
+          payerNote?: string;
+          paymentConfirmedAt?: string | null;
+          paymentConfirmedByName?: string | null;
+        }
+      >(res);
       const json = parsed.data;
       if (!parsed.ok || !json?.success) {
         toast.error(
@@ -1303,26 +1522,53 @@ function LiffSpecialEventsContent() {
         return;
       }
 
+      const resolvedStatus: SpecialEventPaymentStatus =
+        json.paymentStatus || params.paymentStatus;
       setEvents((prev) =>
         prev.map((ev) => {
-          if (ev.id !== eventId) return ev;
+          if (ev.id !== params.eventId) return ev;
           const targetHh = ev.households.find(
-            (h) => h.householdKey === householdKey
+            (h) => h.householdKey === params.householdKey
           );
           if (!targetHh) return ev;
+          const isUnpaid = resolvedStatus === "unpaid";
+          const isConfirmed = resolvedStatus === "confirmed";
           return rebuildClientEventFromHouseholds(
             ev,
             {
-              id: targetHh.responseId || `resp_${householdKey}`,
+              id: targetHh.responseId || `resp_${params.householdKey}`,
               specialEventId: ev.id,
-              householdKey,
+              householdKey: params.householdKey,
               householdLabel: targetHh.householdLabel,
               memberEntriesJson: JSON.stringify(targetHh.memberEntries),
               companionsJson: JSON.stringify(targetHh.companions),
               dateVotesJson: JSON.stringify(targetHh.dateVotes),
               surveyAnswersJson: JSON.stringify(targetHh.surveyAnswers),
               comment: targetHh.comment,
-              feePaid: nextPaid,
+              feePaid: isConfirmed,
+              paymentStatus: resolvedStatus,
+              paymentMethod: isUnpaid
+                ? null
+                : json.paymentMethod !== undefined
+                ? json.paymentMethod
+                : targetHh.paymentMethod,
+              payerNote: isUnpaid
+                ? ""
+                : json.payerNote !== undefined
+                ? json.payerNote
+                : targetHh.payerNote,
+              paymentReportedAt: isUnpaid
+                ? null
+                : targetHh.paymentReportedAtIso,
+              paymentReportedByName: isUnpaid
+                ? null
+                : targetHh.paymentReportedByName,
+              paymentConfirmedAt: isConfirmed
+                ? json.paymentConfirmedAt || new Date().toISOString()
+                : null,
+              paymentConfirmedByName: isConfirmed
+                ? json.paymentConfirmedByName || activeUserName || "幹事"
+                : null,
               updatedByUserId: null,
               updatedByName: targetHh.updatedByName,
               updatedAt: new Date().toISOString(),
@@ -1332,14 +1578,139 @@ function LiffSpecialEventsContent() {
         })
       );
 
-      toast.success(nextPaid ? "集金済にしました！" : "未集金に戻しました");
+      toast.success(
+        resolvedStatus === "confirmed"
+          ? "受領確認を完了しました！"
+          : resolvedStatus === "reported"
+          ? "確認待ち（申告済）に戻しました"
+          : "未申告へ戻しました"
+      );
+
       if (!json.isDemo && activeTeamId !== "demo-team") {
         await loadEvents(true);
       }
     } catch (err) {
-      console.error("[SpecialEvents] handleToggleFeePaid failed:", err);
+      console.error("[SpecialEvents] handleUpdatePaymentStatus failed:", err);
       toast.error(normalizeClientFetchErrorMessage(err));
     }
+  };
+
+  // 幹事・会計による申告済み一括受領確認
+  const handleBulkConfirmReported = async (params: {
+    eventId: string;
+    householdKeys: string[];
+  }) => {
+    if (params.householdKeys.length === 0) return;
+    setBulkConfirmingEventId(params.eventId);
+    try {
+      suppressInvalidationReloadUntilRef.current = Date.now() + 3_000;
+      const res = await fetch(
+        `/api/liff/special-events/${encodeURIComponent(
+          params.eventId
+        )}/fee-paid`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            teamId: activeTeamId,
+            householdKeys: params.householdKeys,
+            paymentStatus: "confirmed",
+            confirmedByName: activeUserName || undefined,
+          }),
+        }
+      );
+      const parsed = await readJsonResponseSafely<
+        SpecialEventMutationBaseResponse & {
+          householdKeys?: string[];
+          updatedCount?: number;
+          paymentConfirmedAt?: string | null;
+          paymentConfirmedByName?: string | null;
+        }
+      >(res);
+      const json = parsed.data;
+      if (!parsed.ok || !json?.success) {
+        toast.error(
+          formatSpecialEventApiFailureMessage(
+            parsed,
+            "一括受領確認に失敗しました"
+          )
+        );
+        return;
+      }
+
+      const confirmedKeys = new Set(
+        json.householdKeys && json.householdKeys.length > 0
+          ? json.householdKeys
+          : params.householdKeys
+      );
+      const confirmedAtIso =
+        json.paymentConfirmedAt || new Date().toISOString();
+      const confirmedBy =
+        json.paymentConfirmedByName || activeUserName || "幹事";
+
+      setEvents((prev) =>
+        prev.map((ev) => {
+          if (ev.id !== params.eventId) return ev;
+          const overrideRows: RawSpecialEventResponseRow[] = ev.households
+            .filter(
+              (h) => h.hasResponded && confirmedKeys.has(h.householdKey)
+            )
+            .map((h) => ({
+              id: h.responseId || `resp_${h.householdKey}`,
+              specialEventId: ev.id,
+              householdKey: h.householdKey,
+              householdLabel: h.householdLabel,
+              memberEntriesJson: JSON.stringify(h.memberEntries),
+              companionsJson: JSON.stringify(h.companions),
+              dateVotesJson: JSON.stringify(h.dateVotes),
+              surveyAnswersJson: JSON.stringify(h.surveyAnswers),
+              comment: h.comment,
+              feePaid: true,
+              paymentStatus: "confirmed",
+              paymentMethod: h.paymentMethod,
+              payerNote: h.payerNote,
+              paymentReportedAt: h.paymentReportedAtIso,
+              paymentReportedByName: h.paymentReportedByName,
+              paymentConfirmedAt: confirmedAtIso,
+              paymentConfirmedByName: confirmedBy,
+              updatedByUserId: null,
+              updatedByName: h.updatedByName,
+              updatedAt: new Date().toISOString(),
+            }));
+          if (overrideRows.length === 0) return ev;
+          return rebuildClientEventFromHouseholds(
+            ev,
+            overrideRows,
+            myHouseholdKey
+          );
+        })
+      );
+
+      const count = json.updatedCount ?? confirmedKeys.size;
+      toast.success(`${count}件の受領を一括確認しました！`);
+
+      if (!json.isDemo && activeTeamId !== "demo-team") {
+        await loadEvents(true);
+      }
+    } catch (err) {
+      console.error("[SpecialEvents] handleBulkConfirmReported failed:", err);
+      toast.error(normalizeClientFetchErrorMessage(err));
+    } finally {
+      setBulkConfirmingEventId(null);
+    }
+  };
+
+  // 集金済チェック切替（後方互換ラッパー）
+  const handleToggleFeePaid = async (
+    eventId: string,
+    householdKey: string,
+    nextPaid: boolean
+  ) => {
+    await handleUpdatePaymentStatus({
+      eventId,
+      householdKey,
+      paymentStatus: nextPaid ? "confirmed" : "unpaid",
+    });
   };
 
   const todayJstKey = useMemo(() => {
@@ -1638,6 +2009,19 @@ function LiffSpecialEventsContent() {
                   {visMeta.icon} {visMeta.shortLabel}
                 </span>
               )}
+              {ev.useFeeCalculation &&
+                ev.mode !== "date_poll" &&
+                (sanitizeSpecialEventPaymentConfig(
+                  ev.paymentConfig
+                ).allowedMethods.includes("paypay") ? (
+                  <span className="px-2 py-0.5 rounded-md bg-[#FF0033] text-white text-[10px] font-black">
+                    📱 PayPay対応
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-700 text-amber-300 border border-amber-400/40 text-[10px] font-black">
+                    💰 集金あり
+                  </span>
+                ))}
               {isDraft ? (
                 <span className="px-2 py-0.5 rounded-md bg-slate-600 text-white text-[10px] font-black">
                   📝 下書き（非公開）
@@ -1686,7 +2070,11 @@ function LiffSpecialEventsContent() {
                   : !myResp.hasResponded
                   ? "⚡ 未回答"
                   : isSurvey
-                  ? `✅ 回答済（${myResp.householdLabel}）`
+                  ? `✅ 回答済（${myResp.householdLabel}）${
+                      ev.useFeeCalculation && myResp.totalFeeAmount > 0
+                        ? ` / ${myResp.totalFeeAmount.toLocaleString()}円`
+                        : ""
+                    }`
                   : myResp.overallState === "attending"
                   ? isPoll
                     ? `✅ 回答済（${myResp.householdLabel}）`
@@ -2053,6 +2441,27 @@ function LiffSpecialEventsContent() {
                   style={{ width: `${responseRatio}%` }}
                 />
               </div>
+              {ev.useFeeCalculation && (
+                <div className="pt-1 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px] font-black">
+                  <span className="text-muted-foreground flex items-center gap-1">
+                    <Coins className="w-3.5 h-3.5 text-amber-600" />
+                    <span>集金予定総額 / 受領済</span>
+                  </span>
+                  <span className="text-foreground tabular-nums flex items-center gap-1.5 flex-wrap">
+                    <span>
+                      {ev.summary.expectedFeeTotal.toLocaleString()}円
+                    </span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      （済 {ev.summary.paidFeeTotal.toLocaleString()}円）
+                    </span>
+                    {canManageThis && ev.summary.reportedHouseholdCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40 text-[10px]">
+                        確認待ち {ev.summary.reportedHouseholdCount}件
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
               {ev.resultsVisibility === "selected_members" && (
                 <p className="text-[10px] font-bold text-rose-700 dark:text-rose-300 flex items-center gap-1">
                   <Lock className="w-3 h-3 shrink-0" />
@@ -2110,16 +2519,23 @@ function LiffSpecialEventsContent() {
               </div>
 
               {ev.useFeeCalculation && (
-                <div className="pt-1 border-t border-border/60 flex items-center justify-between text-[11px] font-black">
+                <div className="pt-1 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px] font-black">
                   <span className="text-muted-foreground flex items-center gap-1">
                     <Coins className="w-3.5 h-3.5 text-amber-600" />
                     <span>会費予定総額 / 集金済</span>
                   </span>
-                  <span className="text-foreground tabular-nums">
-                    {ev.summary.expectedFeeTotal.toLocaleString()}円
-                    <span className="text-emerald-700 dark:text-emerald-400 ml-1.5">
+                  <span className="text-foreground tabular-nums flex items-center gap-1.5 flex-wrap">
+                    <span>
+                      {ev.summary.expectedFeeTotal.toLocaleString()}円
+                    </span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
                       （済 {ev.summary.paidFeeTotal.toLocaleString()}円）
                     </span>
+                    {canManageThis && ev.summary.reportedHouseholdCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40 text-[10px]">
+                        確認待ち {ev.summary.reportedHouseholdCount}件
+                      </span>
+                    )}
                   </span>
                 </div>
               )}
@@ -2296,7 +2712,7 @@ function LiffSpecialEventsContent() {
                 >
                   <ClipboardList className="w-4 h-4 text-teal-600 dark:text-teal-400" />
                   <span>
-                    {isSurvey
+                    {isSurvey && !ev.useFeeCalculation
                       ? "回答一覧・集計・LINE共有"
                       : "回答一覧・集金・LINE共有"}
                   </span>
@@ -2304,6 +2720,35 @@ function LiffSpecialEventsContent() {
               )}
             </div>
           )}
+
+          {(() => {
+            if (!ev.useFeeCalculation || ev.mode === "date_poll" || isUnpublished) {
+              return null;
+            }
+            const editableSet = new Set(
+              ev.myEditableHouseholdKeys && ev.myEditableHouseholdKeys.length > 0
+                ? ev.myEditableHouseholdKeys
+                : myResp
+                ? [myResp.householdKey]
+                : []
+            );
+            const myPayableTargets = ev.households.filter(
+              (hh) =>
+                editableSet.has(hh.householdKey) &&
+                hh.hasResponded &&
+                hh.totalFeeAmount > 0 &&
+                (isSurvey || hh.overallState === "attending")
+            );
+            if (myPayableTargets.length === 0) return null;
+            return (
+              <SpecialEventPayPayPanel
+                event={ev}
+                targets={myPayableTargets}
+                submittingKey={reportingPaymentKey}
+                onReportPayment={handleReportPayment}
+              />
+            );
+          })()}
         </div>
       </article>
     );
@@ -2698,6 +3143,8 @@ function LiffSpecialEventsContent() {
           existingGroupTitles={existingGroupTitles}
           viewerCandidates={viewerCandidates}
           myMemberId={myMemberId}
+          teamId={activeTeamId}
+          recentPayPayConfig={recentPayPayConfig}
           grounds={grounds}
           isSaving={isSavingEvent}
           onClose={() => {
@@ -2746,6 +3193,9 @@ function LiffSpecialEventsContent() {
           onToggleFeePaid={(hhKey, nextPaid) =>
             handleToggleFeePaid(summaryModalEvent.id, hhKey, nextPaid)
           }
+          onUpdatePaymentStatus={handleUpdatePaymentStatus}
+          onBulkConfirmReported={handleBulkConfirmReported}
+          bulkConfirming={bulkConfirmingEventId === summaryModalEvent.id}
         />
       )}
 

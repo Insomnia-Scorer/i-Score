@@ -44,6 +44,7 @@ export const teamSpecialEvents = sqliteTable(
       .notNull()
       .default(true),
     feeTiersJson: text("fee_tiers_json"), // JSON: SpecialEventFeeTier[]
+    paymentConfigJson: text("payment_config_json"), // JSON: SpecialEventPaymentConfig
     candidateDatesJson: text("candidate_dates_json"), // JSON: SpecialEventCandidateDate[]
     questionsJson: text("questions_json"), // JSON: SpecialEventQuestion[]
     resultsVisibility: text("results_visibility").notNull().default("all"), // 'all' | 'managers_only' | 'selected_members'
@@ -89,6 +90,13 @@ export const teamSpecialEventResponses = sqliteTable(
     surveyAnswersJson: text("survey_answers_json").notNull().default("{}"), // JSON: Record<questionId, string | string[]>
     comment: text("comment"),
     feePaid: integer("fee_paid", { mode: "boolean" }).notNull().default(false),
+    paymentStatus: text("payment_status").notNull().default("unpaid"), // 'unpaid' | 'reported' | 'confirmed'
+    paymentMethod: text("payment_method"), // 'cash' | 'paypay' | 'bank_transfer' | 'other'
+    payerNote: text("payer_note"),
+    paymentReportedAt: integer("payment_reported_at", { mode: "timestamp" }),
+    paymentReportedByName: text("payment_reported_by_name"),
+    paymentConfirmedAt: integer("payment_confirmed_at", { mode: "timestamp" }),
+    paymentConfirmedByName: text("payment_confirmed_by_name"),
     updatedByUserId: text("updated_by_user_id"),
     updatedByName: text("updated_by_name"),
     updatedAt: integer("updated_at", { mode: "timestamp" })

@@ -144,6 +144,9 @@ describe("special-events submission resilience & lone-surrogate safety", () => {
       isIdempotentMutationRequest("PATCH", "/api/liff/special-events/spev_123/fee-paid")
     ).toBe(true);
     expect(
+      isIdempotentMutationRequest("POST", "/api/liff/special-events/spev_123/report-payment")
+    ).toBe(true);
+    expect(
       isIdempotentMutationRequest("POST", "/api/liff/special-events")
     ).toBe(false);
 

@@ -112,6 +112,7 @@ async function purgeAllTeamAssetsAndRows(
     linkRows,
     photoRows,
     matchRows,
+    specialEventRows,
   ] = await Promise.all([
     db
       .select({ scorebookLegendUrl: teams.scorebookLegendUrl })
@@ -168,6 +169,12 @@ async function purgeAllTeamAssetsAndRows(
       .where(eq(matches.teamId, teamId))
       .all()
       .catch(() => []),
+    db
+      .select({ paymentConfigJson: teamSpecialEvents.paymentConfigJson })
+      .from(teamSpecialEvents)
+      .where(eq(teamSpecialEvents.teamId, teamId))
+      .all()
+      .catch(() => []),
   ])
 
   const matchIds = matchRows.map((m) => m.id)
@@ -202,6 +209,17 @@ async function purgeAllTeamAssetsAndRows(
   for (const d of docRows) r2Urls.push(d.fileUrl)
   for (const r of ruleRows) r2Urls.push(r.imageUrl, r.pdfUrl)
   for (const l of linkRows) r2Urls.push(l.imageUrl)
+  for (const se of specialEventRows) {
+    if (!se.paymentConfigJson) continue
+    try {
+      const parsed = JSON.parse(se.paymentConfigJson) as { paypayQrImageUrl?: unknown }
+      if (typeof parsed?.paypayQrImageUrl === 'string' && parsed.paypayQrImageUrl.trim()) {
+        r2Urls.push(parsed.paypayQrImageUrl.trim())
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
 
   await deleteR2UrlsSafely(bucket, r2Urls)
 

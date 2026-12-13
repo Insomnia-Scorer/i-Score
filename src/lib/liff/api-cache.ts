@@ -155,6 +155,7 @@ export function isIdempotentMutationRequest(
   if (m === "POST") {
     return (
       /\/api\/liff\/special-events\/[^/?#]+\/respond(?:\?|$)/.test(rawUrl) ||
+      /\/api\/liff\/special-events\/[^/?#]+\/report-payment(?:\?|$)/.test(rawUrl) ||
       /\/api\/liff\/attendance(?:\?|$)/.test(rawUrl) ||
       /\/api\/liff\/active-team(?:\?|$)/.test(rawUrl)
     );

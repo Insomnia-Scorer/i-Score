@@ -22,6 +22,7 @@ import {
   FileText,
   FolderOpen,
   HelpCircle,
+  Info,
   Loader2,
   Lock,
   MapPin,
@@ -35,9 +36,11 @@ import {
   Shield,
   Sparkles,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Utensils,
+  Wallet,
   X,
   XCircle,
 } from "lucide-react";
@@ -56,7 +59,9 @@ import { normalizeRawMapUrlInput } from "@/lib/google-maps";
 import {
   COMPANION_RELATION_PRESETS,
   DEFAULT_SPECIAL_EVENT_FEE_TIERS,
+  DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
   SPECIAL_EVENT_CATEGORIES,
+  SPECIAL_EVENT_PAYMENT_METHODS,
   SPECIAL_EVENT_RESPONSE_UNITS,
   SPECIAL_EVENT_RESULTS_VISIBILITIES,
   SPECIAL_EVENT_TEMPLATES,
@@ -66,15 +71,20 @@ import {
   buildSpecialEventSummaryLineText,
   buildSpecialEventTimeRangeLabel,
   compareHouseholdsByAiueo,
+  computeSurveyOptionFeeBreakdown,
   formatDateKeyToJaLabel,
   formatSpecialEventTargetAudienceSummary,
   formatSurveyQuestionAnswerDisplay,
   getSpecialEventCategoryMeta,
+  getSpecialEventPaymentMethodMeta,
   getSpecialEventResponseUnitMeta,
   getSpecialEventResultsVisibilityMeta,
   getSurveyFreeTextAnswerKey,
+  hasPayPayDestinationConfigured,
   isSurveyFreeTextAnswerKey,
   resolveVenueSiteLabel,
+  sanitizeSpecialEventPaymentConfig,
+  validatePayPayLinkUrlInput,
   type HouseholdResponseView,
   type SpecialEventAttendanceStatus,
   type SpecialEventCandidateDate,
@@ -86,6 +96,9 @@ import {
   type SpecialEventFeeTier,
   type SpecialEventMemberAttendance,
   type SpecialEventMode,
+  type SpecialEventPaymentConfig,
+  type SpecialEventPaymentMethod,
+  type SpecialEventPaymentStatus,
   type SpecialEventQuestion,
   type SpecialEventQuestionType,
   type SpecialEventResponseUnit,
@@ -183,6 +196,7 @@ export interface UpsertSpecialEventPayload {
   allowCompanions: boolean;
   useFeeCalculation: boolean;
   feeTiers: SpecialEventFeeTier[];
+  paymentConfig?: SpecialEventPaymentConfig;
   candidateDates: SpecialEventCandidateDate[];
   questions: SpecialEventQuestion[];
   resultsVisibility: SpecialEventResultsVisibility;
@@ -197,6 +211,8 @@ interface CreateOrEditSpecialEventModalProps {
   existingGroupTitles?: string[];
   viewerCandidates?: SpecialEventViewerCandidate[];
   myMemberId?: string | null;
+  teamId?: string;
+  recentPayPayConfig?: SpecialEventPaymentConfig | null;
   grounds: LiffGroundItem[];
   isSaving: boolean;
   onClose: () => void;
@@ -550,6 +566,8 @@ export function CreateOrEditSpecialEventModal({
   existingGroupTitles = [],
   viewerCandidates = [],
   myMemberId = null,
+  teamId = "demo-team",
+  recentPayPayConfig = null,
   grounds,
   isSaving,
   onClose,
@@ -585,6 +603,13 @@ export function CreateOrEditSpecialEventModal({
   const [includePlayers, setIncludePlayers] = useState(true);
   const [allowCompanions, setAllowCompanions] = useState(true);
   const [useFeeCalculation, setUseFeeCalculation] = useState(true);
+  const [paymentConfig, setPaymentConfig] = useState<SpecialEventPaymentConfig>(
+    () => sanitizeSpecialEventPaymentConfig(null)
+  );
+  const [uploadingQr, setUploadingQr] = useState(false);
+  const [qrUploadError, setQrUploadError] = useState<string | null>(null);
+  const sessionUploadedQrUrlsRef = useRef<Set<string>>(new Set());
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
   const [feeTiers, setFeeTiers] = useState<SpecialEventFeeTier[]>(() =>
     DEFAULT_SPECIAL_EVENT_FEE_TIERS.map((t) => ({ ...t }))
   );
@@ -604,6 +629,108 @@ export function CreateOrEditSpecialEventModal({
   const [confirmDeleteChecked, setConfirmDeleteChecked] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
+  const effectiveTeamId = (teamId || "demo-team").trim() || "demo-team";
+
+  const cleanupUnsavedQrUrls = (urls: readonly string[]) => {
+    if (effectiveTeamId === "demo-team") return;
+    const expectedPrefix = `/api/images/special-events/${effectiveTeamId}/`;
+    const initialSavedQr =
+      sanitizeSpecialEventPaymentConfig(editingEvent?.paymentConfig)
+        .paypayQrImageUrl || "";
+    const targets = urls.filter(
+      (u) => u && u !== initialSavedQr && u.startsWith(expectedPrefix)
+    );
+    for (const url of targets) {
+      void fetch("/api/liff/special-events/upload-qr", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ teamId: effectiveTeamId, url }),
+      }).catch(() => {
+        // ignore best-effort cleanup failure
+      });
+    }
+  };
+
+  const handleRequestClose = () => {
+    const tempUrls = Array.from(sessionUploadedQrUrlsRef.current);
+    sessionUploadedQrUrlsRef.current.clear();
+    cleanupUnsavedQrUrls(tempUrls);
+    onClose();
+  };
+
+  const handleUploadQrFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setUploadingQr(true);
+    setQrUploadError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("teamId", effectiveTeamId);
+      const res = await fetch("/api/liff/special-events/upload-qr", {
+        method: "POST",
+        body: formData,
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        url?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.success || !data.url) {
+        throw new Error(
+          data.error || "QRコード画像のアップロードに失敗しました"
+        );
+      }
+
+      const prevUrl = paymentConfig.paypayQrImageUrl;
+      if (
+        prevUrl &&
+        prevUrl !== data.url &&
+        sessionUploadedQrUrlsRef.current.has(prevUrl)
+      ) {
+        sessionUploadedQrUrlsRef.current.delete(prevUrl);
+        cleanupUnsavedQrUrls([prevUrl]);
+      }
+
+      const initialSavedQr =
+        sanitizeSpecialEventPaymentConfig(editingEvent?.paymentConfig)
+          .paypayQrImageUrl || "";
+      if (data.url !== initialSavedQr && data.url !== "/liff-logo.png") {
+        sessionUploadedQrUrlsRef.current.add(data.url);
+      }
+      setPaymentConfig((prev) => ({
+        ...prev,
+        paypayQrImageUrl: data.url!,
+      }));
+      toast.success("PayPay QRコード画像をアップロードしました");
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "QRコード画像のアップロードに失敗しました";
+      setQrUploadError(msg);
+      toast.error(msg);
+    } finally {
+      setUploadingQr(false);
+    }
+  };
+
+  const handleRemoveQrImage = () => {
+    const currentUrl = paymentConfig.paypayQrImageUrl;
+    if (currentUrl && sessionUploadedQrUrlsRef.current.has(currentUrl)) {
+      sessionUploadedQrUrlsRef.current.delete(currentUrl);
+      cleanupUnsavedQrUrls([currentUrl]);
+    }
+    setPaymentConfig((prev) => ({
+      ...prev,
+      paypayQrImageUrl: "",
+    }));
+  };
+
   useEffect(() => {
     setMounted(true);
   }, []);
@@ -613,6 +740,9 @@ export function CreateOrEditSpecialEventModal({
       setExpandedTextField(null);
       return;
     }
+    sessionUploadedQrUrlsRef.current.clear();
+    setUploadingQr(false);
+    setQrUploadError(null);
     setExpandedTextField(null);
     setConfirmDeleteChecked(false);
     setNewOptionDrafts({});
@@ -651,6 +781,9 @@ export function CreateOrEditSpecialEventModal({
       setIncludePlayers(editingEvent.includePlayers !== false);
       setAllowCompanions(editingEvent.allowCompanions);
       setUseFeeCalculation(editingEvent.useFeeCalculation);
+      setPaymentConfig(
+        sanitizeSpecialEventPaymentConfig(editingEvent.paymentConfig)
+      );
       setFeeTiers(
         editingEvent.feeTiers.length > 0
           ? editingEvent.feeTiers.map((t) => ({ ...t }))
@@ -663,6 +796,7 @@ export function CreateOrEditSpecialEventModal({
         editingEvent.questions.map((q) => ({
           ...q,
           options: [...q.options],
+          ...(q.optionFees ? { optionFees: { ...q.optionFees } } : {}),
           ...(q.freeTextOptions
             ? { freeTextOptions: [...q.freeTextOptions] }
             : {}),
@@ -707,6 +841,7 @@ export function CreateOrEditSpecialEventModal({
       setIncludePlayers(tpl.includePlayers !== false);
       setAllowCompanions(tpl.allowCompanions);
       setUseFeeCalculation(tpl.useFeeCalculation);
+      setPaymentConfig(sanitizeSpecialEventPaymentConfig(tpl.paymentConfig));
       setFeeTiers(
         tpl.feeTiers.length > 0
           ? tpl.feeTiers.map((t) => ({ ...t }))
@@ -735,6 +870,10 @@ export function CreateOrEditSpecialEventModal({
           ...q,
           id: makeLocalId("q"),
           options: [...q.options],
+          ...(q.optionFees ? { optionFees: { ...q.optionFees } } : {}),
+          ...(q.freeTextOptions
+            ? { freeTextOptions: [...q.freeTextOptions] }
+            : {}),
         }))
       );
     }
@@ -763,12 +902,10 @@ export function CreateOrEditSpecialEventModal({
           },
         ]);
       }
-    } else {
+    } else if (nextMode === "date_poll") {
       setResponseUnit("household");
-      if (nextMode === "rsvp" && feeTiers.length === 0) {
-        setFeeTiers(DEFAULT_SPECIAL_EVENT_FEE_TIERS.map((t) => ({ ...t })));
-      }
-      if (nextMode === "date_poll" && candidateDates.length === 0) {
+      setUseFeeCalculation(false);
+      if (candidateDates.length === 0) {
         const [sat1, sat2] = getNextWeekendDateStrings();
         setCandidateDates([
           {
@@ -786,6 +923,11 @@ export function CreateOrEditSpecialEventModal({
             note: "第2候補",
           },
         ]);
+      }
+    } else {
+      setResponseUnit("household");
+      if (feeTiers.length === 0) {
+        setFeeTiers(DEFAULT_SPECIAL_EVENT_FEE_TIERS.map((t) => ({ ...t })));
       }
     }
   };
@@ -831,6 +973,7 @@ export function CreateOrEditSpecialEventModal({
     setIncludePlayers(tpl.includePlayers !== false);
     setAllowCompanions(tpl.allowCompanions);
     setUseFeeCalculation(tpl.useFeeCalculation);
+    setPaymentConfig(sanitizeSpecialEventPaymentConfig(tpl.paymentConfig));
     setFeeTiers(
       tpl.feeTiers.length > 0
         ? tpl.feeTiers.map((t) => ({ ...t }))
@@ -841,6 +984,10 @@ export function CreateOrEditSpecialEventModal({
         ...q,
         id: makeLocalId("q"),
         options: [...q.options],
+        ...(q.optionFees ? { optionFees: { ...q.optionFees } } : {}),
+        ...(q.freeTextOptions
+          ? { freeTextOptions: [...q.freeTextOptions] }
+          : {}),
       }))
     );
     if (tpl.mode === "date_poll" && candidateDates.length === 0) {
@@ -996,6 +1143,29 @@ export function CreateOrEditSpecialEventModal({
     const effectiveIncludePlayers =
       isSurveyMode && effectiveUnit === "player" ? true : includePlayers;
 
+    const effectiveUseFeeCalculation =
+      mode === "date_poll" ? false : useFeeCalculation;
+    let normalizedPaymentConfig = sanitizeSpecialEventPaymentConfig(null);
+    if (effectiveUseFeeCalculation) {
+      if (paymentConfig.allowedMethods.includes("paypay")) {
+        const linkCheck = validatePayPayLinkUrlInput(
+          paymentConfig.paypayLinkUrl
+        );
+        if (!linkCheck.ok) {
+          toast.error(linkCheck.error);
+          return;
+        }
+        normalizedPaymentConfig = sanitizeSpecialEventPaymentConfig({
+          ...paymentConfig,
+          paypayLinkUrl: linkCheck.url,
+        });
+      } else {
+        normalizedPaymentConfig = sanitizeSpecialEventPaymentConfig(
+          paymentConfig
+        );
+      }
+    }
+
     const ok = await onSave(
       {
         title: cleanTitle,
@@ -1018,8 +1188,9 @@ export function CreateOrEditSpecialEventModal({
         includeStaff: effectiveIncludeStaff,
         includePlayers: effectiveIncludePlayers,
         allowCompanions: isSurveyMode ? false : allowCompanions,
-        useFeeCalculation: isSurveyMode ? false : useFeeCalculation,
+        useFeeCalculation: effectiveUseFeeCalculation,
         feeTiers: isSurveyMode ? [] : feeTiers,
+        paymentConfig: normalizedPaymentConfig,
         candidateDates: isSurveyMode ? [] : candidateDates,
         questions,
         resultsVisibility,
@@ -1029,6 +1200,17 @@ export function CreateOrEditSpecialEventModal({
       { addAnotherInGroup }
     );
 
+    if (ok !== false) {
+      const keepQr = effectiveUseFeeCalculation
+        ? normalizedPaymentConfig.paypayQrImageUrl
+        : "";
+      const unusedTempUrls = Array.from(
+        sessionUploadedQrUrlsRef.current
+      ).filter((u) => u !== keepQr);
+      sessionUploadedQrUrlsRef.current.clear();
+      cleanupUnsavedQrUrls(unusedTempUrls);
+    }
+
     if (addAnotherInGroup && ok !== false && !editingEvent) {
       // 同じ「くくり」・期限・単位を維持して次のアンケート作成へ即リセット
       setTitle("");
@@ -1037,6 +1219,8 @@ export function CreateOrEditSpecialEventModal({
       setNewOptionDrafts({});
       setMode("survey");
       setCategory("survey");
+      setUseFeeCalculation(false);
+      setPaymentConfig(sanitizeSpecialEventPaymentConfig(null));
       setQuestions([
         {
           id: makeLocalId("q"),
@@ -1062,7 +1246,7 @@ export function CreateOrEditSpecialEventModal({
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] bg-slate-950/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="w-full max-w-xl max-h-[88dvh] sm:max-h-[90dvh] rounded-t-2xl sm:rounded-2xl border border-border bg-card shadow-xl overflow-hidden flex flex-col"
@@ -1108,14 +1292,14 @@ export function CreateOrEditSpecialEventModal({
               </h2>
               <p className="text-[10px] font-bold text-slate-300 truncate">
                 {isSurveyMode
-                  ? "出欠・会費なしで設問のみを集計（同じ「くくり」で複数作成もOK）"
+                  ? "設問を集計（オプション料金・PayPay集金にも対応／同じ「くくり」で複数作成もOK）"
                   : "通常の練習出欠とは別枠で家族・兄弟同伴やアンケートを集計"}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
             aria-label="閉じる"
           >
@@ -2472,6 +2656,364 @@ export function CreateOrEditSpecialEventModal({
           </div>
           )}
 
+          {/* 4-survey. 単純アンケート用：集金・金額計算設定 */}
+          {isSurveyMode && (
+            <div className="rounded-2xl border border-border overflow-hidden bg-card">
+              <div className="px-3.5 py-2.5 bg-[#0f172a] text-slate-50 border-b-2 border-primary flex items-center justify-between">
+                <span className="text-xs font-black flex items-center gap-1.5">
+                  <Coins className="w-3.5 h-3.5 text-amber-400" />
+                  <span>アンケート集金・オプション金額計算（任意）</span>
+                </span>
+              </div>
+              <div className="p-3.5 space-y-3">
+                <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-border bg-muted/30 cursor-pointer">
+                  <div>
+                    <p className="text-xs font-black text-foreground">
+                      💰 集金・金額計算を使う（PayPay対応可）
+                    </p>
+                    <p className="text-[10px] font-bold text-muted-foreground">
+                      グッズ注文・帽子代・参加費などの合算とPayPay送金案内を行います
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={useFeeCalculation}
+                    onChange={(e) => setUseFeeCalculation(e.target.checked)}
+                    className="w-4 h-4 accent-primary shrink-0"
+                  />
+                </label>
+
+                {useFeeCalculation && (
+                  <div className="p-3 rounded-xl border border-border bg-muted/20 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <label className="text-[11px] font-black text-foreground block">
+                          基本金額（1回答あたり・任意・0円可）
+                        </label>
+                        <p className="text-[10px] font-bold text-muted-foreground">
+                          選択肢ごとに料金を変える場合は0円のままでOKです
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <input
+                          type="number"
+                          min={0}
+                          max={1000000}
+                          step={100}
+                          value={paymentConfig.surveyBaseFeeAmount || ""}
+                          onChange={(e) => {
+                            const val = Math.max(
+                              0,
+                              Math.min(
+                                1_000_000,
+                                Math.floor(Number(e.target.value) || 0)
+                              )
+                            );
+                            setPaymentConfig((prev) => ({
+                              ...prev,
+                              surveyBaseFeeAmount: val,
+                            }));
+                          }}
+                          placeholder="0"
+                          className="w-24 h-8 px-2 rounded-lg border border-border bg-card text-right text-xs font-black tabular-nums"
+                        />
+                        <span className="text-[11px] font-black text-muted-foreground">
+                          円
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-[10px] font-bold text-primary">
+                      ※ 各設問（単一選択・複数選択）の選択肢欄に「＋料金（円）」を設定できます
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 4b. 集金方法・PayPay設定（行事・有料アンケート共通） */}
+          {mode !== "date_poll" && useFeeCalculation && (
+            <div className="rounded-2xl border border-border overflow-hidden bg-card">
+              <div className="px-3.5 py-2.5 bg-[#0f172a] text-slate-50 border-b-2 border-[#FF0033] flex items-center justify-between gap-2">
+                <span className="text-xs font-black flex items-center gap-1.5">
+                  <Wallet className="w-3.5 h-3.5 text-rose-400" />
+                  <span>集金方法・PayPay設定（手数料0円）</span>
+                </span>
+                {paymentConfig.allowedMethods.includes("paypay") && (
+                  <span className="px-2 py-0.5 rounded bg-[#FF0033] text-white text-[10px] font-black shrink-0">
+                    PayPay対応
+                  </span>
+                )}
+              </div>
+
+              <div className="p-3.5 space-y-3">
+                {/* 受付支払方法 */}
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-black text-foreground block">
+                    受け付ける支払い方法（1つ以上選択）
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SPECIAL_EVENT_PAYMENT_METHODS.map((m) => {
+                      const active = paymentConfig.allowedMethods.includes(
+                        m.id
+                      );
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() =>
+                            setPaymentConfig((prev) => {
+                              const exists = prev.allowedMethods.includes(
+                                m.id
+                              );
+                              if (exists && prev.allowedMethods.length <= 1) {
+                                return prev;
+                              }
+                              const nextMethods = exists
+                                ? prev.allowedMethods.filter((x) => x !== m.id)
+                                : [...prev.allowedMethods, m.id];
+                              return {
+                                ...prev,
+                                allowedMethods: nextMethods,
+                                paypayEnabled: nextMethods.includes("paypay"),
+                              };
+                            })
+                          }
+                          className={cn(
+                            "px-3 py-1.5 rounded-xl border text-[11px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer",
+                            active
+                              ? m.id === "paypay"
+                                ? "bg-[#FF0033] text-white border-[#FF0033]"
+                                : "bg-[#0f172a] text-white border-[#0f172a]"
+                              : "bg-muted/30 text-foreground border-border hover:bg-muted"
+                          )}
+                        >
+                          {active && <Check className="w-3 h-3" />}
+                          <span>{m.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 支払期限 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-border bg-muted/20">
+                  <label className="text-[11px] font-black text-foreground">
+                    お支払い期限（任意）
+                  </label>
+                  <input
+                    type="date"
+                    value={paymentConfig.paymentDueDate || ""}
+                    onChange={(e) =>
+                      setPaymentConfig((prev) => ({
+                        ...prev,
+                        paymentDueDate: e.target.value || null,
+                      }))
+                    }
+                    className="h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                  />
+                </div>
+
+                {/* PayPay詳細設定 */}
+                {paymentConfig.allowedMethods.includes("paypay") && (
+                  <div className="rounded-xl border border-[#FF0033]/30 bg-[#FF0033]/[0.04] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-black text-foreground flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-[#FF0033] text-white text-[10px] font-black">
+                          PayPay
+                        </span>
+                        受取先アカウント設定
+                      </span>
+                      {recentPayPayConfig &&
+                        hasPayPayDestinationConfigured(recentPayPayConfig) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPaymentConfig((prev) => ({
+                                ...prev,
+                                paypayDisplayName:
+                                  recentPayPayConfig.paypayDisplayName,
+                                paypayId: recentPayPayConfig.paypayId,
+                                paypayLinkUrl: recentPayPayConfig.paypayLinkUrl,
+                                paypayQrImageUrl:
+                                  recentPayPayConfig.paypayQrImageUrl,
+                                paymentGuide:
+                                  prev.paymentGuide ||
+                                  recentPayPayConfig.paymentGuide,
+                              }));
+                              toast.success("前回のPayPay設定を反映しました");
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-muted text-[10.5px] font-black text-primary cursor-pointer"
+                          >
+                            📋 前回のPayPay設定を反映
+                          </button>
+                        )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="text-[10.5px] font-black text-foreground block">
+                          受取人表示名
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={paymentConfig.paypayDisplayName}
+                          onChange={(e) =>
+                            setPaymentConfig((prev) => ({
+                              ...prev,
+                              paypayDisplayName: e.target.value,
+                            }))
+                          }
+                          placeholder="例: 山田 太郎（会計）"
+                          className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10.5px] font-black text-foreground block">
+                          PayPay ID（推奨）
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={paymentConfig.paypayId}
+                          onChange={(e) =>
+                            setPaymentConfig((prev) => ({
+                              ...prev,
+                              paypayId: e.target.value,
+                            }))
+                          }
+                          placeholder="例: taro_yamada_123"
+                          className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[10.5px] font-black text-foreground block">
+                        PayPay 送金・マイコードURL（https://qr.paypay.ne.jp/... 等）
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={600}
+                        value={paymentConfig.paypayLinkUrl}
+                        onChange={(e) =>
+                          setPaymentConfig((prev) => ({
+                            ...prev,
+                            paypayLinkUrl: e.target.value,
+                          }))
+                        }
+                        placeholder="PayPayアプリで発行した共有リンクをそのまま貼り付け"
+                        className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                      />
+                      {(() => {
+                        if (!paymentConfig.paypayLinkUrl.trim()) return null;
+                        const linkCheck = validatePayPayLinkUrlInput(
+                          paymentConfig.paypayLinkUrl
+                        );
+                        if (!linkCheck.ok) {
+                          return (
+                            <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400">
+                              ⚠️ {linkCheck.error}
+                            </p>
+                          );
+                        }
+                        return (
+                          <p className="text-[10.5px] font-bold text-emerald-700 dark:text-emerald-400">
+                            ✓ 有効なPayPayリンク（{linkCheck.url}）
+                          </p>
+                        );
+                      })()}
+                    </div>
+
+                    {/* QRコード画像アップロード */}
+                    <div className="space-y-1.5">
+                      <label className="text-[10.5px] font-black text-foreground block">
+                        PayPay QRコード画像（任意・マイコードのスクショ等）
+                      </label>
+                      <input
+                        ref={qrFileInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        onChange={(e) => void handleUploadQrFile(e)}
+                        className="hidden"
+                      />
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <button
+                          type="button"
+                          disabled={uploadingQr}
+                          onClick={() => qrFileInputRef.current?.click()}
+                          className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-black text-foreground inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                        >
+                          {uploadingQr ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {paymentConfig.paypayQrImageUrl
+                              ? "QR画像を変更"
+                              : "QR画像をアップロード"}
+                          </span>
+                        </button>
+
+                        {paymentConfig.paypayQrImageUrl && (
+                          <div className="flex items-center gap-2 rounded-lg border border-border bg-card p-1.5">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={paymentConfig.paypayQrImageUrl}
+                              alt="PayPay QRコードプレビュー"
+                              className="w-14 h-14 object-contain rounded bg-white"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleRemoveQrImage}
+                              className="px-2 py-1 rounded-md text-[10.5px] font-black text-red-600 hover:bg-red-500/10 cursor-pointer"
+                            >
+                              削除
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {qrUploadError && (
+                        <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400">
+                          ⚠️ {qrUploadError}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-start gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-[10.5px] text-muted-foreground leading-relaxed">
+                      <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
+                      <span>
+                        PayPay個人間送金（手数料0円・チーム内実費精算向け）として案内します。受取側のアカウントはPayPayの本人確認（eKYC）が必要です。マイコードのリンク・QRは一定期間で期限切れになる場合があるため、PayPay IDの併用登録をおすすめします。
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* 支払い案内メモ */}
+                <div className="space-y-1">
+                  <label className="text-[11px] font-black text-foreground block">
+                    支払い案内メモ（任意）
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={500}
+                    value={paymentConfig.paymentGuide}
+                    onChange={(e) =>
+                      setPaymentConfig((prev) => ({
+                        ...prev,
+                        paymentGuide: e.target.value,
+                      }))
+                    }
+                    placeholder="例: 送金メモに『選手氏名』をご記入のうえ、送金後にイベントカードの「支払済を申告する」を押してください。"
+                    className="w-full p-2.5 rounded-xl border border-border bg-card text-xs font-bold text-foreground leading-relaxed resize-y focus:outline-none focus:border-primary"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 5. カスタムアンケート項目 */}
           <div className="rounded-2xl border border-border overflow-hidden bg-card">
             <div
@@ -2662,6 +3204,7 @@ export function CreateOrEditSpecialEventModal({
                               const isFreeTextOn =
                                 q.type === "single" &&
                                 Boolean(q.freeTextOptions?.includes(opt));
+                              const currentOptFee = q.optionFees?.[opt] || 0;
                               return (
                                 <span
                                   key={`${q.id}_opt_${optIdx}`}
@@ -2673,6 +3216,55 @@ export function CreateOrEditSpecialEventModal({
                                   )}
                                 >
                                   <span>{opt}</span>
+                                  {mode !== "date_poll" && useFeeCalculation && (
+                                    <span className="inline-flex items-center gap-0.5 ml-0.5">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={1000000}
+                                        step={100}
+                                        value={currentOptFee || ""}
+                                        onChange={(e) => {
+                                          const rawVal = Math.max(
+                                            0,
+                                            Math.min(
+                                              1_000_000,
+                                              Math.floor(
+                                                Number(e.target.value) || 0
+                                              )
+                                            )
+                                          );
+                                          setQuestions((prev) =>
+                                            prev.map((item) => {
+                                              if (item.id !== q.id) return item;
+                                              const nextFees = {
+                                                ...(item.optionFees || {}),
+                                              };
+                                              if (rawVal > 0) {
+                                                nextFees[opt] = rawVal;
+                                              } else {
+                                                delete nextFees[opt];
+                                              }
+                                              return {
+                                                ...item,
+                                                optionFees:
+                                                  Object.keys(nextFees).length >
+                                                  0
+                                                    ? nextFees
+                                                    : undefined,
+                                              };
+                                            })
+                                          );
+                                        }}
+                                        placeholder="0"
+                                        aria-label={`${opt} の料金`}
+                                        className="w-16 h-6 px-1.5 rounded border border-border bg-background text-right text-[10px] font-black tabular-nums focus:outline-none focus:border-primary"
+                                      />
+                                      <span className="text-[9.5px] font-bold text-muted-foreground">
+                                        円
+                                      </span>
+                                    </span>
+                                  )}
                                   {q.type === "single" && (
                                     <button
                                       type="button"
@@ -2732,9 +3324,17 @@ export function CreateOrEditSpecialEventModal({
                                               x !== opt &&
                                               nextOptions.includes(x)
                                           );
+                                          const nextFees = {
+                                            ...(item.optionFees || {}),
+                                          };
+                                          delete nextFees[opt];
                                           return {
                                             ...item,
                                             options: nextOptions,
+                                            optionFees:
+                                              Object.keys(nextFees).length > 0
+                                                ? nextFees
+                                                : undefined,
                                             freeTextOptions:
                                               nextFree.length > 0
                                                 ? nextFree
@@ -2970,7 +3570,7 @@ export function CreateOrEditSpecialEventModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="px-4 h-11 rounded-xl border border-border bg-card hover:bg-muted text-xs font-black text-foreground cursor-pointer"
             >
               キャンセル
@@ -3278,12 +3878,30 @@ export function RespondSpecialEventModal({
     const effectiveComps = !allMembersAbsent ? companions : [];
 
     let totalFee = 0;
-    if (event.mode === "rsvp" && event.useFeeCalculation) {
-      for (const m of presentList) {
-        totalFee += tierPriceMap.get(m.feeTierId) || 0;
-      }
-      for (const c of effectiveComps) {
-        totalFee += tierPriceMap.get(c.feeTierId) || 0;
+    if (event.useFeeCalculation && event.mode !== "date_poll") {
+      const optionFeeItems = computeSurveyOptionFeeBreakdown(
+        event.questions,
+        surveyAnswers
+      );
+      const optionFeeTotal = optionFeeItems.reduce(
+        (sum, item) => sum + item.subtotal,
+        0
+      );
+      if (event.mode === "survey") {
+        const baseFee =
+          sanitizeSpecialEventPaymentConfig(event.paymentConfig)
+            .surveyBaseFeeAmount || 0;
+        totalFee = baseFee + optionFeeTotal;
+      } else {
+        for (const m of presentList) {
+          totalFee += tierPriceMap.get(m.feeTierId) || 0;
+        }
+        for (const c of effectiveComps) {
+          totalFee += tierPriceMap.get(c.feeTierId) || 0;
+        }
+        if (!allMembersAbsent) {
+          totalFee += optionFeeTotal;
+        }
       }
     }
 
@@ -3294,7 +3912,7 @@ export function RespondSpecialEventModal({
       totalFee,
       allMembersAbsent,
     };
-  }, [companions, event, memberEntries]);
+  }, [companions, event, memberEntries, surveyAnswers]);
 
   if (!mounted || !isOpen || !event) return null;
 
@@ -4115,6 +4733,15 @@ export function RespondSpecialEventModal({
                                 >
                                   <span className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                     <span>{opt}</span>
+                                    {event.useFeeCalculation &&
+                                      (q.optionFees?.[opt] || 0) > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-black tabular-nums">
+                                          +¥
+                                          {(
+                                            q.optionFees?.[opt] || 0
+                                          ).toLocaleString()}
+                                        </span>
+                                      )}
                                     {isFreeTextOption && (
                                       <span className="px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[9.5px] font-black">
                                         ✏️ 自由記載あり
@@ -4191,7 +4818,16 @@ export function RespondSpecialEventModal({
                                     : "border-border bg-card hover:bg-muted/50 text-foreground"
                                 )}
                               >
-                                <span>{opt}</span>
+                                <span className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                  <span>{opt}</span>
+                                  {event.useFeeCalculation &&
+                                    (q.optionFees?.[opt] || 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-black tabular-nums">
+                                        +¥
+                                        {(q.optionFees?.[opt] || 0).toLocaleString()}
+                                      </span>
+                                    )}
+                                </span>
                                 {checked && (
                                   <Check className="w-4 h-4 text-primary shrink-0" />
                                 )}
@@ -4280,15 +4916,42 @@ export function RespondSpecialEventModal({
                 )}
               </div>
               {event.useFeeCalculation && (
-                <div className="font-black tabular-nums">
-                  <span className="text-[10px] text-slate-300 mr-1">
-                    世帯会費:
+                <div className="font-black tabular-nums flex items-center gap-1.5">
+                  {sanitizeSpecialEventPaymentConfig(
+                    event.paymentConfig
+                  ).allowedMethods.includes("paypay") && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#FF0033] text-white text-[9.5px] font-black">
+                      PayPay対応
+                    </span>
+                  )}
+                  <span className="text-[10px] text-slate-300">
+                    合計金額:
                   </span>
                   <span className="text-amber-300 text-sm">
                     {liveCalculation.totalFee.toLocaleString()}円
                   </span>
                 </div>
               )}
+            </div>
+          )}
+
+          {event.mode === "survey" && event.useFeeCalculation && (
+            <div className="px-3 py-2 rounded-xl bg-[#0f172a] text-slate-50 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-black text-slate-100 truncate">
+                  お支払い予定額
+                </span>
+                {sanitizeSpecialEventPaymentConfig(
+                  event.paymentConfig
+                ).allowedMethods.includes("paypay") && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#FF0033] text-white text-[9.5px] font-black shrink-0">
+                    PayPay対応
+                  </span>
+                )}
+              </div>
+              <span className="text-amber-300 text-sm font-black tabular-nums shrink-0">
+                ¥{liveCalculation.totalFee.toLocaleString()}
+              </span>
             </div>
           )}
 
@@ -4331,7 +4994,18 @@ interface SpecialEventResponsesSummaryModalProps {
   canEditResponses: boolean;
   onClose: () => void;
   onProxyEditHousehold: (householdKey: string) => void;
-  onToggleFeePaid: (householdKey: string, nextPaid: boolean) => Promise<void>;
+  onToggleFeePaid?: (householdKey: string, nextPaid: boolean) => Promise<void>;
+  onUpdatePaymentStatus?: (params: {
+    eventId: string;
+    householdKey: string;
+    paymentStatus: SpecialEventPaymentStatus;
+    paymentMethod?: SpecialEventPaymentMethod | null;
+  }) => Promise<void>;
+  onBulkConfirmReported?: (params: {
+    eventId: string;
+    householdKeys: string[];
+  }) => Promise<void>;
+  bulkConfirming?: boolean;
 }
 
 export function SpecialEventResponsesSummaryModal({
@@ -4342,6 +5016,9 @@ export function SpecialEventResponsesSummaryModal({
   onClose,
   onProxyEditHousehold,
   onToggleFeePaid,
+  onUpdatePaymentStatus,
+  onBulkConfirmReported,
+  bulkConfirming = false,
 }: SpecialEventResponsesSummaryModalProps) {
   const { liff, currentTeam } = useLiff();
   const [mounted, setMounted] = useState(false);
@@ -4350,6 +5027,9 @@ export function SpecialEventResponsesSummaryModal({
   >("households");
   const [hhFilter, setHhFilter] = useState<
     "all" | "attending" | "absent" | "unanswered"
+  >("all");
+  const [paymentFilter, setPaymentFilter] = useState<
+    "all" | "unpaid" | "reported" | "confirmed" | "paypay"
   >("all");
   const [shareTemplateKind, setShareTemplateKind] = useState<
     "announce" | "summary"
@@ -4404,6 +5084,7 @@ export function SpecialEventResponsesSummaryModal({
     if (!isOpen) return;
     setActiveTab("households");
     setHhFilter("all");
+    setPaymentFilter("all");
     setIsEditedManually(false);
   }, [isOpen, event?.id]);
 
@@ -4411,12 +5092,65 @@ export function SpecialEventResponsesSummaryModal({
 
   const tierLabelById = new Map(event.feeTiers.map((t) => [t.id, t.label]));
   const questionTitleById = new Map(event.questions.map((q) => [q.id, q.title]));
+  const paymentConfig = sanitizeSpecialEventPaymentConfig(event.paymentConfig);
+  const paypayEnabled = paymentConfig.allowedMethods.includes("paypay");
+  const reportedKeys = event.households
+    .filter(
+      (hh) =>
+        hh.hasResponded &&
+        hh.totalFeeAmount > 0 &&
+        hh.paymentStatus === "reported" &&
+        (event.mode === "survey" || hh.overallState === "attending")
+    )
+    .map((hh) => hh.householdKey);
+
+  const handleApplyPaymentStatus = async (
+    householdKey: string,
+    paymentStatus: SpecialEventPaymentStatus,
+    paymentMethod?: SpecialEventPaymentMethod | null
+  ) => {
+    if (!canEditResponses) return;
+    setTogglingKey(householdKey);
+    try {
+      if (onUpdatePaymentStatus) {
+        await onUpdatePaymentStatus({
+          eventId: event.id,
+          householdKey,
+          paymentStatus,
+          paymentMethod,
+        });
+      } else if (onToggleFeePaid) {
+        await onToggleFeePaid(householdKey, paymentStatus === "confirmed");
+      }
+    } finally {
+      setTogglingKey(null);
+    }
+  };
 
   const filteredHouseholds = [...event.households]
     .filter((hh) => {
-      if (hhFilter === "attending") return hh.overallState === "attending";
-      if (hhFilter === "absent") return hh.overallState === "absent";
-      if (hhFilter === "unanswered") return !hh.hasResponded && !hh.isAllOnLeave;
+      if (hhFilter === "attending" && hh.overallState !== "attending") {
+        return false;
+      }
+      if (hhFilter === "absent" && hh.overallState !== "absent") {
+        return false;
+      }
+      if (hhFilter === "unanswered" && (hh.hasResponded || hh.isAllOnLeave)) {
+        return false;
+      }
+      if (
+        event.useFeeCalculation &&
+        event.mode !== "date_poll" &&
+        paymentFilter !== "all"
+      ) {
+        const isPayable =
+          hh.hasResponded &&
+          hh.totalFeeAmount > 0 &&
+          (event.mode === "survey" || hh.overallState === "attending");
+        if (!isPayable) return false;
+        if (paymentFilter === "paypay") return hh.paymentMethod === "paypay";
+        return hh.paymentStatus === paymentFilter;
+      }
       return true;
     })
     .sort(compareHouseholdsByAiueo);
@@ -4661,6 +5395,80 @@ export function SpecialEventResponsesSummaryModal({
                 ))}
               </div>
 
+              {/* 集金ステータスフィルタ＆申告済み一括受領確認バー */}
+              {event.useFeeCalculation && event.mode !== "date_poll" && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10.5px] font-black text-muted-foreground">
+                      支払状況:
+                    </span>
+                    {(
+                      [
+                        { id: "all" as const, label: "すべて" },
+                        { id: "unpaid" as const, label: "未申告" },
+                        {
+                          id: "reported" as const,
+                          label: `申告済(${reportedKeys.length})`,
+                        },
+                        {
+                          id: "confirmed" as const,
+                          label: `受領済(${event.summary.paidHouseholdCount})`,
+                        },
+                        ...(paypayEnabled
+                          ? [{ id: "paypay" as const, label: "PayPay" }]
+                          : []),
+                      ] as const
+                    ).map((pf) => (
+                      <button
+                        key={pf.id}
+                        type="button"
+                        onClick={() => setPaymentFilter(pf.id)}
+                        className={cn(
+                          "px-2.5 py-1 rounded-lg border text-[10.5px] font-black transition-colors cursor-pointer",
+                          paymentFilter === pf.id
+                            ? pf.id === "paypay"
+                              ? "bg-[#FF0033] text-white border-[#FF0033]"
+                              : "bg-[#0f172a] text-white border-[#0f172a]"
+                            : "bg-card text-foreground border-border hover:bg-muted"
+                        )}
+                      >
+                        {pf.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {canEditResponses &&
+                    onBulkConfirmReported &&
+                    reportedKeys.length > 0 && (
+                      <div className="rounded-xl border border-amber-500/45 bg-amber-500/10 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] font-black text-amber-900 dark:text-amber-200">
+                          確認待ちの支払申告が {reportedKeys.length}件 あります
+                        </div>
+                        <button
+                          type="button"
+                          disabled={bulkConfirming}
+                          onClick={() =>
+                            void onBulkConfirmReported({
+                              eventId: event.id,
+                              householdKeys: reportedKeys,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-[11px] font-black text-white disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          {bulkConfirming ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            申告済みを一括で受領確認（{reportedKeys.length}件）
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                </div>
+              )}
+
               {/* 並び順インジケータ */}
               <div className="flex items-center justify-between px-0.5 text-[10.5px] font-bold text-muted-foreground">
                 <span>該当 {filteredHouseholds.length}件</span>
@@ -4680,14 +5488,24 @@ export function SpecialEventResponsesSummaryModal({
                     event.responseUnit !== "household"
                       ? hh.memberEntries[0]?.roleGroup
                       : null;
+                  const showPaymentBlock =
+                    event.useFeeCalculation &&
+                    event.mode !== "date_poll" &&
+                    hh.hasResponded &&
+                    hh.totalFeeAmount > 0 &&
+                    (event.mode === "survey" || hh.overallState === "attending");
+                  const methodMeta = hh.paymentMethod
+                    ? getSpecialEventPaymentMethodMeta(hh.paymentMethod)
+                    : null;
+                  const isUpdatingThis = togglingKey === hh.householdKey;
 
                   return (
                     <div
                       key={hh.householdKey}
                       className="rounded-2xl border border-border bg-card p-3 space-y-2 shadow-2xs"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                           <span className="text-xs font-black text-foreground truncate">
                             {hh.householdLabel}
                           </span>
@@ -4728,43 +5546,125 @@ export function SpecialEventResponsesSummaryModal({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {event.mode === "rsvp" &&
-                            event.useFeeCalculation &&
-                            hh.overallState === "attending" &&
-                            hh.totalFeeAmount > 0 && (
-                              <button
-                                type="button"
-                                disabled={
-                                  !canEditResponses ||
-                                  togglingKey === hh.householdKey
-                                }
-                                onClick={async () => {
-                                  setTogglingKey(hh.householdKey);
-                                  try {
-                                    await onToggleFeePaid(
-                                      hh.householdKey,
-                                      !hh.feePaid
-                                    );
-                                  } finally {
-                                    setTogglingKey(null);
-                                  }
-                                }}
-                                className={cn(
-                                  "px-2.5 py-1 rounded-lg border text-[10px] font-black inline-flex items-center gap-1 transition-all cursor-pointer",
-                                  hh.feePaid
-                                    ? "bg-emerald-600 text-white border-emerald-600"
-                                    : "bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 hover:bg-amber-500/25"
-                                )}
-                                title="タップで集金済/未集金を切り替え"
-                              >
-                                <Coins className="w-3 h-3" />
-                                <span>
-                                  {hh.totalFeeAmount.toLocaleString()}円{" "}
-                                  {hh.feePaid ? "済" : "未集金"}
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          {showPaymentBlock && (
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {methodMeta && (
+                                <span
+                                  className={cn(
+                                    "px-1.5 py-0.5 rounded-md text-[10px] font-black",
+                                    hh.paymentMethod === "paypay"
+                                      ? "bg-[#FF0033] text-white"
+                                      : "bg-muted text-foreground border border-border"
+                                  )}
+                                >
+                                  {methodMeta.shortLabel}
                                 </span>
-                              </button>
-                            )}
+                              )}
+
+                              {canEditResponses ? (
+                                hh.paymentStatus === "reported" ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isUpdatingThis}
+                                      onClick={() =>
+                                        void handleApplyPaymentStatus(
+                                          hh.householdKey,
+                                          "confirmed",
+                                          hh.paymentMethod
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {isUpdatingThis ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <CheckCircle2 className="w-3 h-3" />
+                                      )}
+                                      <span>
+                                        {hh.totalFeeAmount.toLocaleString()}円 受領確認
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isUpdatingThis}
+                                      onClick={() =>
+                                        void handleApplyPaymentStatus(
+                                          hh.householdKey,
+                                          "unpaid",
+                                          null
+                                        )
+                                      }
+                                      className="px-2 py-1 rounded-lg border border-border bg-muted/40 hover:bg-muted text-[10px] font-black text-foreground disabled:opacity-50 cursor-pointer"
+                                      title="申告を取り消して未申告へ戻す"
+                                    >
+                                      未申告へ
+                                    </button>
+                                  </>
+                                ) : hh.paymentStatus === "confirmed" ? (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdatingThis}
+                                    onClick={() =>
+                                      void handleApplyPaymentStatus(
+                                        hh.householdKey,
+                                        hh.paymentReportedAtIso ? "reported" : "unpaid",
+                                        hh.paymentReportedAtIso
+                                          ? hh.paymentMethod
+                                          : null
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white border border-emerald-600 text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    title="タップで未確認状態へ戻す"
+                                  >
+                                    <Coins className="w-3 h-3" />
+                                    <span>
+                                      {hh.totalFeeAmount.toLocaleString()}円 済 ✓
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdatingThis}
+                                    onClick={() =>
+                                      void handleApplyPaymentStatus(
+                                        hh.householdKey,
+                                        "confirmed",
+                                        hh.paymentMethod
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    title="タップで受領済にする"
+                                  >
+                                    <Coins className="w-3 h-3" />
+                                    <span>
+                                      {hh.totalFeeAmount.toLocaleString()}円 未申告→確認
+                                    </span>
+                                  </button>
+                                )
+                              ) : (
+                                <span
+                                  className={cn(
+                                    "px-2 py-0.5 rounded-lg border text-[10px] font-black inline-flex items-center gap-1",
+                                    hh.paymentStatus === "confirmed"
+                                      ? "bg-emerald-600 text-white border-emerald-600"
+                                      : hh.paymentStatus === "reported"
+                                      ? "bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/40"
+                                      : "bg-muted text-muted-foreground border-border"
+                                  )}
+                                >
+                                  <Coins className="w-3 h-3" />
+                                  {hh.totalFeeAmount.toLocaleString()}円{" "}
+                                  {hh.paymentStatus === "confirmed"
+                                    ? "済"
+                                    : hh.paymentStatus === "reported"
+                                    ? "申告済"
+                                    : "未申告"}
+                                </span>
+                              )}
+                            </div>
+                          )}
 
                           {canEditResponses && (
                             <button
@@ -4780,6 +5680,12 @@ export function SpecialEventResponsesSummaryModal({
                           )}
                         </div>
                       </div>
+
+                      {showPaymentBlock && hh.payerNote && (
+                        <div className="px-2.5 py-1 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-bold text-amber-900 dark:text-amber-200">
+                          💳 支払メモ: {hh.payerNote}
+                        </div>
+                      )}
 
                       {event.mode === "rsvp" &&
                         hh.overallState === "attending" && (
@@ -4929,37 +5835,108 @@ export function SpecialEventResponsesSummaryModal({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
 
-                  {event.useFeeCalculation && (
-                    <div className="p-3.5 bg-muted/35 border-t border-border space-y-2">
-                      <div className="flex items-center justify-between text-xs font-black">
-                        <span className="text-foreground">会費 集金進捗</span>
-                        <span className="text-emerald-700 dark:text-emerald-400 tabular-nums">
-                          {event.summary.paidFeeTotal.toLocaleString()}円 /{" "}
-                          {event.summary.expectedFeeTotal.toLocaleString()}円
-                        </span>
-                      </div>
-                      <div className="h-2.5 w-full rounded-full bg-muted border border-border overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-600 transition-all"
-                          style={{
-                            width: `${
-                              event.summary.expectedFeeTotal > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round(
-                                      (event.summary.paidFeeTotal /
-                                        event.summary.expectedFeeTotal) *
-                                        100
-                                    )
-                                  )
-                                : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  )}
+              {/* 1b. 集金・支払い方法サマリー（行事＆有料アンケート共通） */}
+              {event.useFeeCalculation && event.mode !== "date_poll" && (
+                <div className="rounded-2xl border border-border overflow-hidden bg-card">
+                  <div className="px-3.5 py-2.5 bg-[#0f172a] text-slate-50 border-b-2 border-emerald-500 flex items-center justify-between gap-2">
+                    <span className="text-xs font-black flex items-center gap-1.5">
+                      <Coins className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>集金進捗・支払方法別サマリー</span>
+                    </span>
+                    <span className="text-xs font-black text-emerald-300 tabular-nums">
+                      予定総額 {event.summary.expectedFeeTotal.toLocaleString()}円
+                    </span>
+                  </div>
+                  <div className="p-3.5 space-y-3">
+                    {(() => {
+                      const expected = Math.max(0, event.summary.expectedFeeTotal);
+                      const confirmed = Math.max(0, event.summary.paidFeeTotal);
+                      const reported = Math.max(0, event.summary.reportedFeeTotal);
+                      const remaining = Math.max(0, expected - confirmed - reported);
+                      const confirmedPct =
+                        expected > 0 ? Math.min(100, (confirmed / expected) * 100) : 0;
+                      const reportedPct =
+                        expected > 0
+                          ? Math.min(100 - confirmedPct, (reported / expected) * 100)
+                          : 0;
+                      return (
+                        <>
+                          <div className="h-3 w-full rounded-full bg-muted border border-border overflow-hidden flex">
+                            {confirmedPct > 0 && (
+                              <div
+                                className="h-full bg-emerald-600 transition-all"
+                                style={{ width: `${confirmedPct}%` }}
+                              />
+                            )}
+                            {reportedPct > 0 && (
+                              <div
+                                className="h-full bg-amber-500 transition-all"
+                                style={{ width: `${reportedPct}%` }}
+                              />
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2 text-center">
+                            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-2 py-2">
+                              <div className="text-[10px] font-black text-emerald-800 dark:text-emerald-300">
+                                受領済 ({event.summary.paidHouseholdCount}件)
+                              </div>
+                              <div className="text-xs font-black text-foreground tabular-nums mt-0.5">
+                                {confirmed.toLocaleString()}円
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-2 py-2">
+                              <div className="text-[10px] font-black text-amber-800 dark:text-amber-300">
+                                申告済 ({event.summary.reportedHouseholdCount}件)
+                              </div>
+                              <div className="text-xs font-black text-foreground tabular-nums mt-0.5">
+                                {reported.toLocaleString()}円
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-border bg-muted/40 px-2 py-2">
+                              <div className="text-[10px] font-black text-muted-foreground">
+                                未申告
+                              </div>
+                              <div className="text-xs font-black text-foreground tabular-nums mt-0.5">
+                                {remaining.toLocaleString()}円
+                              </div>
+                            </div>
+                          </div>
+
+                          {(event.summary.paypayConfirmedTotal > 0 ||
+                            event.summary.cashConfirmedTotal > 0 ||
+                            event.summary.otherConfirmedTotal > 0) && (
+                            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/60 text-[10.5px] font-bold">
+                              {event.summary.paypayConfirmedTotal > 0 && (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-[#FF0033] px-2 py-0.5 text-white font-black">
+                                  PayPay受領済:{" "}
+                                  {event.summary.paypayConfirmedTotal.toLocaleString()}
+                                  円
+                                </span>
+                              )}
+                              {event.summary.cashConfirmedTotal > 0 && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 text-foreground font-black">
+                                  現金受領済:{" "}
+                                  {event.summary.cashConfirmedTotal.toLocaleString()}
+                                  円
+                                </span>
+                              )}
+                              {event.summary.otherConfirmedTotal > 0 && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 text-foreground font-black">
+                                  振込・他受領済:{" "}
+                                  {event.summary.otherConfirmedTotal.toLocaleString()}
+                                  円
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
                 </div>
               )}
 

@@ -1249,6 +1249,7 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
       squadLinks,
       squadPhotos,
       squadMatches,
+      squadSpecialEvents,
     ] = await Promise.all([
       db
         .select({
@@ -1299,6 +1300,12 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
         .where(eq(matches.teamId, squadId))
         .all()
         .catch(() => []),
+      db
+        .select({ paymentConfigJson: teamSpecialEvents.paymentConfigJson })
+        .from(teamSpecialEvents)
+        .where(eq(teamSpecialEvents.teamId, squadId))
+        .all()
+        .catch(() => []),
     ]);
 
     const snapshotUrls: Array<string | null | undefined> = [];
@@ -1336,6 +1343,17 @@ liffAdminMgmtRouter.delete("/teams/squad/:squadId", async (c) => {
       r2Urls.push(r.imageUrl, r.pdfUrl);
     }
     for (const l of squadLinks) r2Urls.push(l.imageUrl);
+    for (const se of squadSpecialEvents) {
+      if (!se.paymentConfigJson) continue;
+      try {
+        const parsed = JSON.parse(se.paymentConfigJson) as { paypayQrImageUrl?: unknown };
+        if (typeof parsed?.paypayQrImageUrl === "string" && parsed.paypayQrImageUrl.trim()) {
+          r2Urls.push(parsed.paypayQrImageUrl.trim());
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
 
     const bucket = c.env.BUCKET;
     await deleteR2UrlsSafely(bucket, r2Urls);

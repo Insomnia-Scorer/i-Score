@@ -2,6 +2,8 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SPECIAL_EVENT_FEE_TIERS,
+  DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+  SPECIAL_EVENT_TEMPLATES,
   buildDemoSpecialEventsBundle,
   buildSpecialEventAnnouncementLineText,
   buildSpecialEventCsvContent,
@@ -10,6 +12,7 @@ import {
   buildSpecialEventSummaryLineText,
   buildTeamHouseholdUnits,
   buildTeamResponseUnits,
+  computeSurveyOptionFeeBreakdown,
   evaluateSpecialEventResultAccess,
   formatSpecialEventCompactDeadline,
   formatSpecialEventMiniCalendarLabels,
@@ -21,6 +24,7 @@ import {
   normalizeResultViewerMemberIds,
   normalizeSpecialEventGroupTitle,
   normalizeSpecialEventMode,
+  normalizeSpecialEventPaymentStatus,
   normalizeSpecialEventResponseUnit,
   normalizeSpecialEventResultsVisibility,
   normalizeSurveyQuestions,
@@ -28,7 +32,10 @@ import {
   resolveSpecialEventPublishState,
   resolveSpecialEventShareMapUrl,
   resolveVenueSiteLabel,
+  sanitizePayPayLinkUrl,
+  sanitizeSpecialEventPaymentConfig,
   toHubSpecialEventSummary,
+  validatePayPayLinkUrlInput,
   type RawSpecialEventResponseRow,
   type SpecialEventDetailItem,
 } from "@/lib/liff/special-events-schema";
@@ -1753,5 +1760,493 @@ describe("special-events-schema", () => {
       fullLabel: "保護者・スタッフ（選手除く）",
       tone: "parents_and_staff",
     });
+  });
+
+  it("validates and extracts PayPay link URLs safely while rejecting unsafe or non-PayPay URLs", () => {
+    const shareText =
+      "PayPayで送金してください https://qr.paypay.ne.jp/28180104example123 （期限まで）";
+    const okShare = validatePayPayLinkUrlInput(shareText);
+    expect(okShare.ok).toBe(true);
+    if (okShare.ok) {
+      expect(okShare.url).toBe("https://qr.paypay.ne.jp/28180104example123");
+    }
+
+    const okPayHost = validatePayPayLinkUrlInput(
+      "https://pay.paypay.ne.jp/req_abc_123"
+    );
+    expect(okPayHost.ok).toBe(true);
+    expect(sanitizePayPayLinkUrl("https://pay.paypay.ne.jp/req_abc_123")).toBe(
+      "https://pay.paypay.ne.jp/req_abc_123"
+    );
+
+    expect(
+      validatePayPayLinkUrlInput("http://qr.paypay.ne.jp/insecure").ok
+    ).toBe(false);
+    expect(
+      validatePayPayLinkUrlInput("javascript:alert(1)").ok
+    ).toBe(false);
+    expect(
+      validatePayPayLinkUrlInput("https://example.com/fake-paypay").ok
+    ).toBe(false);
+    expect(sanitizePayPayLinkUrl("https://evil.example.org/phish")).toBe("");
+
+    const cfg = sanitizeSpecialEventPaymentConfig({
+      allowedMethods: ["paypay", "paypay", "cash", "invalid"],
+      paypayDisplayName: "  会計 太郎  ",
+      paypayId: "@taro_paypay ",
+      paypayLinkUrl: shareText,
+      paypayQrImageUrl: "/api/images/special-events/team-1/paypay-qr-1.png",
+      paymentDueDate: "2026-12-20",
+      surveyBaseFeeAmount: -500,
+    });
+    expect(cfg.allowedMethods).toEqual(["paypay", "cash"]);
+    expect(cfg.paypayDisplayName).toBe("会計 太郎");
+    expect(cfg.paypayId).toBe("@taro_paypay");
+    expect(cfg.paypayLinkUrl).toBe(
+      "https://qr.paypay.ne.jp/28180104example123"
+    );
+    expect(cfg.surveyBaseFeeAmount).toBe(0);
+    expect(cfg.paymentDueDate).toBe("2026-12-20");
+
+    const tpl = SPECIAL_EVENT_TEMPLATES.find(
+      (t) => t.id === "survey_goods_paypay"
+    );
+    expect(tpl).toBeDefined();
+    expect(tpl?.mode).toBe("survey");
+    expect(tpl?.useFeeCalculation).toBe(true);
+    expect(tpl?.paymentConfig?.allowedMethods).toContain("paypay");
+  });
+
+  it("calculates fees for paid simple surveys (base fee + single/multiple option fees + 0-yen option) and outputs LINE/CSV", () => {
+    const questions = normalizeSurveyQuestions([
+      {
+        id: "q_cap",
+        title: "チーム公式キャップ購入",
+        type: "single",
+        options: ["購入しない（0円）", "Jサイズ（2,800円）", "Mサイズ（2,800円）"],
+        optionFees: {
+          "Jサイズ（2,800円）": 2800,
+          "Mサイズ（2,800円）": 2800,
+        },
+        required: true,
+      },
+      {
+        id: "q_items",
+        title: "追加グッズ（複数選択可）",
+        type: "multiple",
+        options: ["ストッキング（1,200円）", "タオル（1,500円）"],
+        optionFees: {
+          "ストッキング（1,200円）": 1200,
+          "タオル（1,500円）": 1500,
+        },
+        required: false,
+      },
+    ]);
+
+    const breakdown1 = computeSurveyOptionFeeBreakdown(questions, {
+      q_cap: "Mサイズ（2,800円）",
+      q_items: ["ストッキング（1,200円）", "タオル（1,500円）"],
+    });
+    const optionFeeTotal1 = breakdown1.reduce((sum, x) => sum + x.subtotal, 0);
+    expect(optionFeeTotal1).toBe(5500);
+
+    const units = [
+      {
+        householdKey: "hh_p_1",
+        householdLabel: "山田 家",
+        sortKana: "やまだ",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [],
+      },
+      {
+        householdKey: "hh_p_2",
+        householdLabel: "佐藤 家",
+        sortKana: "さとう",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [],
+      },
+    ];
+    const paymentConfig = sanitizeSpecialEventPaymentConfig({
+      allowedMethods: ["paypay", "cash"],
+      paypayDisplayName: "会計 山田",
+      paypayId: "kaikei_id",
+      paypayLinkUrl: "https://qr.paypay.ne.jp/goods001",
+      paymentDueDate: "2026-12-25",
+      surveyBaseFeeAmount: 500,
+    });
+    const rows: RawSpecialEventResponseRow[] = [
+      {
+        id: "r1",
+        specialEventId: "ev_goods",
+        householdKey: "hh_p_1",
+        householdLabel: "山田 家",
+        memberEntriesJson: "[]",
+        companionsJson: "[]",
+        dateVotesJson: "[]",
+        surveyAnswersJson: JSON.stringify({
+          q_cap: "Mサイズ（2,800円）",
+          q_items: ["ストッキング（1,200円）", "タオル（1,500円）"],
+        }),
+        comment: "",
+        feePaid: false,
+        paymentStatus: "reported",
+        paymentMethod: "paypay",
+        payerNote: "山田太郎 PayPay送金済",
+        updatedByUserId: "u1",
+        updatedByName: "山田 母",
+        updatedAt: "2026-12-10T10:00:00Z",
+      },
+      {
+        id: "r2",
+        specialEventId: "ev_goods",
+        householdKey: "hh_p_2",
+        householdLabel: "佐藤 家",
+        memberEntriesJson: "[]",
+        companionsJson: "[]",
+        dateVotesJson: "[]",
+        surveyAnswersJson: JSON.stringify({
+          q_cap: "購入しない（0円）",
+        }),
+        comment: "",
+        feePaid: false,
+        paymentStatus: "unpaid",
+        updatedByUserId: "u2",
+        updatedByName: "佐藤 母",
+        updatedAt: "2026-12-10T11:00:00Z",
+      },
+    ];
+
+    const built = buildSpecialEventHouseholdsAndSummary({
+      units,
+      responseRows: rows,
+      mode: "survey",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: [],
+      candidateDates: [],
+      questions,
+      paymentConfig,
+    });
+    const yamada = built.households.find((h) => h.householdKey === "hh_p_1")!;
+    const sato = built.households.find((h) => h.householdKey === "hh_p_2")!;
+    expect(yamada.totalFeeAmount).toBe(6000); // base 500 + 2800 + 1200 + 1500
+    expect(sato.totalFeeAmount).toBe(500); // base 500 + 0-yen option
+    expect(built.summary.expectedFeeTotal).toBe(6500);
+    expect(built.summary.reportedFeeTotal).toBe(6000);
+    expect(built.summary.reportedHouseholdCount).toBe(1);
+    expect(built.summary.paypayReportedOrPaidCount).toBe(1);
+
+    const paidSurveyDetail: SpecialEventDetailItem = {
+      id: "ev_goods",
+      teamId: "team-1",
+      title: "キャップ・グッズ購入受付",
+      groupTitle: null,
+      category: "survey",
+      mode: "survey",
+      responseUnit: "household",
+      status: "open",
+      publishDate: null,
+      publishDateLabel: null,
+      publishState: "published",
+      eventDate: null,
+      eventDateLabel: null,
+      startTime: null,
+      endTime: null,
+      timeRangeLabel: "",
+      location: "",
+      locationUrl: "",
+      venueSiteUrl: "",
+      interimDeadlineDate: null,
+      interimDeadlineDateLabel: null,
+      deadlineDate: "2026-12-20",
+      deadlineDateLabel: "12月20日(日)",
+      description: "",
+      importantNotice: "",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: [],
+      paymentConfig,
+      candidateDates: [],
+      questions,
+      resultsVisibility: "all",
+      resultViewerMemberIds: [],
+      resultViewerNames: [],
+      resultViewerCount: 0,
+      canViewResults: true,
+      canManageThisEvent: true,
+      createdByUserId: null,
+      createdByName: null,
+      canDelete: true,
+      isMyHouseholdTarget: true,
+      myHouseholdResponse: yamada,
+      myEditableHouseholdKeys: ["hh_p_1"],
+      myRespondedCount: 1,
+      myEditableCount: 1,
+      households: built.households,
+      summary: built.summary,
+    };
+
+    const announceText = buildSpecialEventAnnouncementLineText({
+      event: paidSurveyDetail,
+      teamName: "〇〇クラブ",
+      pageUrl: "https://example.com/liff/events?id=ev_goods",
+    });
+    expect(announceText).toContain("PayPay");
+    expect(announceText).toContain("支払期限");
+
+    const paidCsv = buildSpecialEventCsvContent(paidSurveyDetail);
+    expect(paidCsv).toContain("集金額(円)");
+    expect(paidCsv).toContain("集金状況");
+    expect(paidCsv).toContain("支払方法");
+    expect(paidCsv).toContain("支払メモ");
+    expect(paidCsv).toContain("6000");
+
+    const unpaidCsv = buildSpecialEventCsvContent({
+      ...paidSurveyDetail,
+      useFeeCalculation: false,
+    });
+    expect(unpaidCsv).not.toContain("集金額(円)");
+    expect(unpaidCsv).not.toContain("会費合計");
+  });
+
+  it("handles 3-state payment workflow (unpaid -> reported -> confirmed), legacy feePaid, and viewer redaction", () => {
+    expect(normalizeSpecialEventPaymentStatus(null, true)).toBe("confirmed");
+    expect(normalizeSpecialEventPaymentStatus(null, false)).toBe("unpaid");
+    expect(normalizeSpecialEventPaymentStatus("reported", false)).toBe("reported");
+
+    const units = [
+      {
+        householdKey: "hh_1",
+        householdLabel: "鈴木 家",
+        sortKana: "すずき",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m1",
+            name: "鈴木 父",
+            roleGroup: "father" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+      {
+        householdKey: "hh_2",
+        householdLabel: "高橋 家",
+        sortKana: "たかはし",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m2",
+            name: "高橋 母",
+            roleGroup: "mother" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+      {
+        householdKey: "hh_3",
+        householdLabel: "伊藤 家",
+        sortKana: "いとう",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m3",
+            name: "伊藤 コーチ",
+            roleGroup: "staff" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+    ];
+
+    const built = buildSpecialEventHouseholdsAndSummary({
+      units,
+      responseRows: [
+        {
+          id: "r_paypay",
+          specialEventId: "ev_party",
+          householdKey: "hh_1",
+          householdLabel: "鈴木 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m1",
+              name: "鈴木 父",
+              roleGroup: "father",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: true,
+          paymentStatus: "confirmed",
+          paymentMethod: "paypay",
+          payerNote: "PayPay完了",
+          updatedByUserId: "u1",
+          updatedByName: "鈴木 父",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "r_reported",
+          specialEventId: "ev_party",
+          householdKey: "hh_2",
+          householdLabel: "高橋 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m2",
+              name: "高橋 母",
+              roleGroup: "mother",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: false,
+          paymentStatus: "reported",
+          paymentMethod: "paypay",
+          payerNote: "確認願います",
+          updatedByUserId: "u2",
+          updatedByName: "高橋 母",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "r_legacy_paid",
+          specialEventId: "ev_party",
+          householdKey: "hh_3",
+          householdLabel: "伊藤 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m3",
+              name: "伊藤 コーチ",
+              roleGroup: "staff",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: true,
+          paymentMethod: "cash",
+          updatedByUserId: "u3",
+          updatedByName: "伊藤 コーチ",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+      ],
+      mode: "rsvp",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: DEFAULT_SPECIAL_EVENT_FEE_TIERS,
+      candidateDates: [],
+      questions: [],
+      paymentConfig: DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG,
+    });
+
+    const adultTier = DEFAULT_SPECIAL_EVENT_FEE_TIERS.find(
+      (t) => t.id === "adult"
+    )!;
+    const hhSuzuki = built.households.find((h) => h.householdKey === "hh_1")!;
+    expect(built.households.find((h) => h.householdKey === "hh_3")?.paymentStatus).toBe(
+      "confirmed"
+    );
+    expect(built.summary.paidFeeTotal).toBe(adultTier.amount * 2);
+    expect(built.summary.reportedFeeTotal).toBe(adultTier.amount);
+    expect(built.summary.reportedHouseholdCount).toBe(1);
+    expect(built.summary.paypayConfirmedTotal).toBe(adultTier.amount);
+    expect(built.summary.cashConfirmedTotal).toBe(adultTier.amount);
+    expect(built.summary.paypayReportedOrPaidCount).toBe(2);
+
+    const paymentCfg = sanitizeSpecialEventPaymentConfig({
+      allowedMethods: ["paypay", "cash"],
+      paypayId: "team_kaikei",
+      paypayLinkUrl: "https://qr.paypay.ne.jp/party123",
+    });
+    const detail: SpecialEventDetailItem = {
+      id: "ev_party",
+      teamId: "team-1",
+      title: "納会",
+      groupTitle: null,
+      category: "party",
+      mode: "rsvp",
+      responseUnit: "household",
+      status: "open",
+      publishDate: null,
+      publishDateLabel: null,
+      publishState: "published",
+      eventDate: "2026-12-27",
+      eventDateLabel: "12月27日(日)",
+      startTime: "18:00",
+      endTime: "20:00",
+      timeRangeLabel: "18:00〜20:00",
+      location: "会館",
+      locationUrl: "",
+      venueSiteUrl: "",
+      interimDeadlineDate: null,
+      interimDeadlineDateLabel: null,
+      deadlineDate: null,
+      deadlineDateLabel: null,
+      description: "",
+      importantNotice: "",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: [...DEFAULT_SPECIAL_EVENT_FEE_TIERS],
+      paymentConfig: paymentCfg,
+      candidateDates: [],
+      questions: [],
+      resultsVisibility: "managers_only",
+      resultViewerMemberIds: [],
+      resultViewerNames: [],
+      resultViewerCount: 0,
+      canViewResults: false,
+      canManageThisEvent: false,
+      createdByUserId: null,
+      createdByName: null,
+      canDelete: false,
+      isMyHouseholdTarget: true,
+      myHouseholdResponse: hhSuzuki,
+      myEditableHouseholdKeys: ["hh_1"],
+      myRespondedCount: 1,
+      myEditableCount: 1,
+      households: built.households,
+      summary: built.summary,
+    };
+
+    const redacted = redactSpecialEventForNonViewer(detail);
+    expect(redacted.paymentConfig?.paypayId).toBe("team_kaikei");
+    expect(redacted.paymentConfig?.paypayLinkUrl).toBe(
+      "https://qr.paypay.ne.jp/party123"
+    );
+    expect(redacted.summary.reportedFeeTotal).toBe(0);
+    expect(redacted.summary.reportedHouseholdCount).toBe(0);
+    expect(redacted.summary.paypayReportedOrPaidCount).toBe(0);
+    expect(redacted.summary.paypayConfirmedTotal).toBe(0);
+    expect(redacted.summary.cashConfirmedTotal).toBe(0);
+    expect(redacted.summary.otherConfirmedTotal).toBe(0);
+    expect(redacted.households.map((h) => h.householdKey)).toEqual(["hh_1"]);
   });
 });

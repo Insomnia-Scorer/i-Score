@@ -1,6 +1,6 @@
 // filepath: src/api/liff/special-events.ts
 import { Hono } from "hono";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import {
   parentChildRelations,
@@ -26,6 +26,8 @@ import {
   normalizeSpecialEventFeeTiers,
   normalizeSpecialEventGroupTitle,
   normalizeSpecialEventMode,
+  normalizeSpecialEventPaymentMethod,
+  normalizeSpecialEventPaymentStatus,
   normalizeSpecialEventPublishDate,
   normalizeSpecialEventResponseUnit,
   normalizeSpecialEventResultsVisibility,
@@ -36,10 +38,15 @@ import {
   resolveHouseholdSortKana,
   resolveSpecialEventPublishState,
   resolveSpecialEventSortDateKey,
+  sanitizeSpecialEventPaymentConfig,
   toHubSpecialEventSummary,
+  validatePayPayLinkUrlInput,
   type HubSpecialEventSummary,
   type RawSpecialEventResponseRow,
   type SpecialEventDetailItem,
+  type SpecialEventPaymentConfig,
+  type SpecialEventPaymentMethod,
+  type SpecialEventPaymentStatus,
   type SpecialEventResponseUnit,
   type SpecialEventViewerCandidate,
   type TeamHouseholdUnit,
@@ -52,6 +59,7 @@ import {
   isGoogleMapsShortUrl,
   normalizeRawMapUrlInput,
 } from "@/lib/google-maps";
+import { deleteR2UrlsSafely, validateScopedImageAssetUrl } from "@/lib/r2-cleanup";
 import {
   parseMemberSubRoles,
   resolveAdultMemberGroupAffiliation,
@@ -62,6 +70,78 @@ import { validateSafeHttpUrl } from "@/lib/utils";
 import type { WorkerEnv } from "@/types/api";
 
 const liffSpecialEventsRouter = new Hono<{ Bindings: WorkerEnv }>();
+const SAFE_TEAM_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+async function cleanupUnreferencedSpecialEventQrUrls(
+  db: ReturnType<typeof drizzle>,
+  bucket: R2Bucket | null | undefined,
+  teamId: string,
+  candidateUrls: ReadonlyArray<string | null | undefined>
+): Promise<void> {
+  if (!bucket || !teamId) return;
+  const expectedPrefix = `/api/images/special-events/${teamId}/`;
+  const cleanCandidates = candidateUrls
+    .map((u) => (typeof u === "string" ? u.trim() : ""))
+    .filter((u) => Boolean(u && u.startsWith(expectedPrefix)));
+  if (cleanCandidates.length === 0) return;
+
+  const remainingRows = await db
+    .select({ paymentConfigJson: teamSpecialEvents.paymentConfigJson })
+    .from(teamSpecialEvents)
+    .where(eq(teamSpecialEvents.teamId, teamId))
+    .all()
+    .catch(() => []);
+
+  const stillReferenced = new Set<string>();
+  for (const row of remainingRows) {
+    if (!row.paymentConfigJson) continue;
+    const cfg = sanitizeSpecialEventPaymentConfig(row.paymentConfigJson);
+    if (cfg.paypayQrImageUrl) {
+      stillReferenced.add(cfg.paypayQrImageUrl);
+    }
+  }
+
+  const unreferenced = cleanCandidates.filter((u) => !stillReferenced.has(u));
+  if (unreferenced.length === 0) return;
+
+  await deleteR2UrlsSafely(bucket, unreferenced, {
+    allowedKeyPrefixes: [`special-events/${teamId}/`],
+  });
+}
+
+function validateAndSanitizePaymentConfigInput(
+  rawPaymentConfig: unknown,
+  teamId: string
+):
+  | { ok: true; paymentConfig: SpecialEventPaymentConfig }
+  | { ok: false; error: string } {
+  if (rawPaymentConfig && typeof rawPaymentConfig === "object" && !Array.isArray(rawPaymentConfig)) {
+    const rec = rawPaymentConfig as Record<string, unknown>;
+    const linkCheck = validatePayPayLinkUrlInput(rec.paypayLinkUrl);
+    if (!linkCheck.ok) {
+      return { ok: false, error: linkCheck.error };
+    }
+    const rawQr = typeof rec.paypayQrImageUrl === "string" ? rec.paypayQrImageUrl.trim() : "";
+    if (rawQr && rawQr !== "/liff-logo.png") {
+      const expectedPrefix = `/api/images/special-events/${teamId}/`;
+      const assetCheck = validateScopedImageAssetUrl(rawQr, {
+        allowedR2KeyPrefixes: [`special-events/${teamId}/`],
+      });
+      if (!assetCheck.ok || !rawQr.startsWith(expectedPrefix)) {
+        return {
+          ok: false,
+          error: assetCheck.ok
+            ? "PayPay QRコード画像はアップロードされた正規画像のみ指定できます"
+            : assetCheck.error,
+        };
+      }
+    }
+  }
+  return {
+    ok: true,
+    paymentConfig: sanitizeSpecialEventPaymentConfig(rawPaymentConfig),
+  };
+}
 
 const ROLE_JA_LABELS: Record<string, string> = {
   admin: "IT管理者",
@@ -283,6 +363,7 @@ export interface RawSpecialEventDbRow {
   allowCompanions: boolean | number;
   useFeeCalculation: boolean | number;
   feeTiersJson: string | null;
+  paymentConfigJson?: string | null;
   candidateDatesJson: string | null;
   questionsJson: string | null;
   resultsVisibility?: string | null;
@@ -446,11 +527,12 @@ export function buildSpecialEventDetailItemsFromRaw(params: {
           ? false
           : row.allowCompanions === true || row.allowCompanions === 1;
       const useFeeCalculation =
-        mode === "survey"
-          ? false
-          : row.useFeeCalculation === true || row.useFeeCalculation === 1;
+        row.useFeeCalculation === true || row.useFeeCalculation === 1;
       const feeTiers =
         mode === "survey" ? [] : normalizeSpecialEventFeeTiers(row.feeTiersJson);
+      const paymentConfig = sanitizeSpecialEventPaymentConfig(
+        row.paymentConfigJson
+      );
       const candidateDates =
         mode === "survey" ? [] : normalizeCandidateDates(row.candidateDatesJson);
       const questions = normalizeSurveyQuestions(row.questionsJson);
@@ -476,13 +558,23 @@ export function buildSpecialEventDetailItemsFromRaw(params: {
         feeTiers,
         candidateDates,
         questions,
+        paymentConfig,
       });
 
-      const householdByKey = new Map(
+      const rawHouseholdByKey = new Map(
         built.households.map((h) => [h.householdKey, h])
       );
       const myEditableHouseholdKeys = unitsBundle.myEditableHouseholdKeys.filter(
-        (k) => householdByKey.has(k)
+        (k) => rawHouseholdByKey.has(k)
+      );
+      const editableKeySet = new Set(myEditableHouseholdKeys);
+      const finalHouseholds = accessEval.canManageThisEvent
+        ? built.households
+        : built.households.map((h) =>
+            editableKeySet.has(h.householdKey) ? h : { ...h, payerNote: "" }
+          );
+      const householdByKey = new Map(
+        finalHouseholds.map((h) => [h.householdKey, h])
       );
       const myEditableResponses = myEditableHouseholdKeys
         .map((k) => householdByKey.get(k))
@@ -541,6 +633,7 @@ export function buildSpecialEventDetailItemsFromRaw(params: {
         allowCompanions,
         useFeeCalculation,
         feeTiers,
+        paymentConfig,
         candidateDates,
         questions,
         resultsVisibility,
@@ -557,7 +650,7 @@ export function buildSpecialEventDetailItemsFromRaw(params: {
         myEditableHouseholdKeys,
         myRespondedCount,
         myEditableCount,
-        households: built.households,
+        households: finalHouseholds,
         summary: built.summary,
       };
 
@@ -843,12 +936,179 @@ interface UpsertSpecialEventBody {
   allowCompanions?: boolean;
   useFeeCalculation?: boolean;
   feeTiers?: unknown;
+  paymentConfig?: unknown;
   candidateDates?: unknown;
   questions?: unknown;
   resultsVisibility?: string;
   resultViewerMemberIds?: unknown;
   createdByName?: string;
 }
+
+const UPLOAD_QR_MAX_BYTES = 5 * 1024 * 1024;
+const ALLOWED_QR_MIME_MAP: Record<string, { ext: string; mime: string }> = {
+  "image/png": { ext: "png", mime: "image/png" },
+  "image/jpeg": { ext: "jpg", mime: "image/jpeg" },
+  "image/jpg": { ext: "jpg", mime: "image/jpeg" },
+  "image/webp": { ext: "webp", mime: "image/webp" },
+  "image/gif": { ext: "gif", mime: "image/gif" },
+};
+const ALLOWED_QR_EXT_MAP: Record<string, { ext: string; mime: string }> = {
+  png: { ext: "png", mime: "image/png" },
+  jpg: { ext: "jpg", mime: "image/jpeg" },
+  jpeg: { ext: "jpg", mime: "image/jpeg" },
+  webp: { ext: "webp", mime: "image/webp" },
+  gif: { ext: "gif", mime: "image/gif" },
+};
+
+/**
+ * POST /api/liff/special-events/upload-qr — PayPay QRコード画像のR2アップロード
+ */
+liffSpecialEventsRouter.post("/upload-qr", async (c) => {
+  try {
+    const formData = await c.req.formData();
+    const file = formData.get("file");
+    const teamId = String(formData.get("teamId") || "").trim();
+
+    if (!teamId || !SAFE_TEAM_ID_RE.test(teamId)) {
+      return c.json(
+        { success: false, error: "有効なチームIDが指定されていません" },
+        400
+      );
+    }
+
+    if (teamId === "demo-team") {
+      return c.json({
+        success: true,
+        isDemo: true,
+        url: "/liff-logo.png",
+      });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const access = await resolveCallerTeamAccess(c);
+    if (!isTeamSpecialEventManager(access, teamId)) {
+      return c.json(
+        { success: false, error: "PayPay QRコードのアップロード権限がありません" },
+        403
+      );
+    }
+
+    if (!(file instanceof File) || file.size <= 0) {
+      return c.json(
+        { success: false, error: "アップロードするQRコード画像ファイルを選択してください" },
+        400
+      );
+    }
+
+    if (file.size > UPLOAD_QR_MAX_BYTES) {
+      return c.json(
+        { success: false, error: "QRコード画像は5MB以下のファイルを選択してください" },
+        400
+      );
+    }
+
+    const normalizedMime = (file.type || "").trim().toLowerCase();
+    const fileExt = (file.name || "").split(".").pop()?.trim().toLowerCase() || "";
+    const resolvedType =
+      ALLOWED_QR_MIME_MAP[normalizedMime] ||
+      ALLOWED_QR_EXT_MAP[fileExt] ||
+      null;
+    if (!resolvedType) {
+      return c.json(
+        { success: false, error: "PNG / JPEG / WebP / GIF形式の画像を選択してください" },
+        400
+      );
+    }
+
+    if (!c.env.BUCKET) {
+      return c.json(
+        { success: false, error: "画像ストレージが設定されていません" },
+        500
+      );
+    }
+
+    const r2Key = `special-events/${teamId}/paypay-qr-${Date.now()}-${crypto
+      .randomUUID()
+      .slice(0, 8)}.${resolvedType.ext}`;
+    const arrayBuffer = await file.arrayBuffer();
+    await c.env.BUCKET.put(r2Key, arrayBuffer, {
+      httpMetadata: { contentType: resolvedType.mime },
+    });
+
+    return c.json({
+      success: true,
+      url: `/api/images/${r2Key}`,
+    });
+  } catch (err: unknown) {
+    console.error("[POST /api/liff/special-events/upload-qr Error]:", err);
+    return c.json(
+      { success: false, error: "PayPay QRコード画像のアップロードに失敗しました" },
+      500
+    );
+  }
+});
+
+/**
+ * DELETE /api/liff/special-events/upload-qr — 未保存または差し替え済みのPayPay QR画像をR2から安全削除
+ */
+liffSpecialEventsRouter.delete("/upload-qr", async (c) => {
+  try {
+    const body = (await c.req.json()) as { teamId?: string; url?: string };
+    const teamId = (body.teamId || "").trim();
+    const url = (body.url || "").trim();
+
+    if (!teamId || !SAFE_TEAM_ID_RE.test(teamId) || !url) {
+      return c.json(
+        { success: false, error: "削除対象のチームIDまたは画像URLが指定されていません" },
+        400
+      );
+    }
+
+    if (teamId === "demo-team" || url === "/liff-logo.png") {
+      return c.json({ success: true, isDemo: true });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const access = await resolveCallerTeamAccess(c);
+    if (!isTeamSpecialEventManager(access, teamId)) {
+      return c.json(
+        { success: false, error: "PayPay QRコードの削除権限がありません" },
+        403
+      );
+    }
+
+    const assetCheck = validateScopedImageAssetUrl(url, {
+      allowedR2KeyPrefixes: [`special-events/${teamId}/`],
+    });
+    if (!assetCheck.ok || !url.startsWith(`/api/images/special-events/${teamId}/`)) {
+      return c.json(
+        {
+          success: false,
+          error: assetCheck.ok
+            ? "PayPay QRコード画像のパスが不正です"
+            : assetCheck.error,
+        },
+        400
+      );
+    }
+
+    const db = drizzle(c.env.DB);
+    await cleanupUnreferencedSpecialEventQrUrls(
+      db,
+      c.env.BUCKET,
+      teamId,
+      [url]
+    );
+
+    return c.json({ success: true });
+  } catch (err: unknown) {
+    console.error("[DELETE /api/liff/special-events/upload-qr Error]:", err);
+    return c.json(
+      { success: false, error: "PayPay QRコード画像の削除に失敗しました" },
+      500
+    );
+  }
+});
 
 /**
  * PATCH /api/liff/special-events/group-rename — 同一くくり（グループ名）の一括名称変更・解除
@@ -1025,8 +1285,27 @@ liffSpecialEventsRouter.post("/", async (c) => {
         ? true
         : body.includePlayers !== false;
     const allowCompanions = isSurveyOnly ? false : body.allowCompanions !== false;
-    const useFeeCalculation = isSurveyOnly ? false : body.useFeeCalculation !== false;
+    const useFeeCalculation =
+      mode === "date_poll"
+        ? false
+        : isSurveyOnly
+        ? Boolean(body.useFeeCalculation)
+        : body.useFeeCalculation !== false;
     const feeTiers = isSurveyOnly ? [] : normalizeSpecialEventFeeTiers(body.feeTiers);
+    let paymentConfig = sanitizeSpecialEventPaymentConfig(null);
+    if (mode !== "date_poll" && body.paymentConfig !== undefined) {
+      const paymentConfigCheck = validateAndSanitizePaymentConfigInput(
+        body.paymentConfig,
+        teamId
+      );
+      if (!paymentConfigCheck.ok) {
+        return c.json(
+          { success: false, error: paymentConfigCheck.error },
+          400
+        );
+      }
+      paymentConfig = paymentConfigCheck.paymentConfig;
+    }
     const candidateDates = isSurveyOnly
       ? []
       : normalizeCandidateDates(body.candidateDates);
@@ -1105,6 +1384,7 @@ liffSpecialEventsRouter.post("/", async (c) => {
       allowCompanions,
       useFeeCalculation,
       feeTiersJson: JSON.stringify(feeTiers),
+      paymentConfigJson: JSON.stringify(paymentConfig),
       candidateDatesJson: JSON.stringify(candidateDates),
       questionsJson: JSON.stringify(questions),
       resultsVisibility,
@@ -1362,16 +1642,36 @@ liffSpecialEventsRouter.put("/:specialEventId", async (c) => {
       : body.allowCompanions !== undefined
       ? Boolean(body.allowCompanions)
       : Boolean(existing.allowCompanions);
-    const useFeeCalculation = isSurveyOnly
-      ? false
-      : body.useFeeCalculation !== undefined
-      ? Boolean(body.useFeeCalculation)
-      : Boolean(existing.useFeeCalculation);
+    const useFeeCalculation =
+      mode === "date_poll"
+        ? false
+        : body.useFeeCalculation !== undefined
+        ? Boolean(body.useFeeCalculation)
+        : Boolean(existing.useFeeCalculation);
     const feeTiers = isSurveyOnly
       ? []
       : body.feeTiers !== undefined
       ? normalizeSpecialEventFeeTiers(body.feeTiers)
       : normalizeSpecialEventFeeTiers(existing.feeTiersJson);
+    const existingPaymentConfig = sanitizeSpecialEventPaymentConfig(
+      existing.paymentConfigJson
+    );
+    let paymentConfig = existingPaymentConfig;
+    if (mode === "date_poll") {
+      paymentConfig = sanitizeSpecialEventPaymentConfig(null);
+    } else if (body.paymentConfig !== undefined) {
+      const paymentConfigCheck = validateAndSanitizePaymentConfigInput(
+        body.paymentConfig,
+        existing.teamId
+      );
+      if (!paymentConfigCheck.ok) {
+        return c.json(
+          { success: false, error: paymentConfigCheck.error },
+          400
+        );
+      }
+      paymentConfig = paymentConfigCheck.paymentConfig;
+    }
     const candidateDates = isSurveyOnly
       ? []
       : body.candidateDates !== undefined
@@ -1445,6 +1745,7 @@ liffSpecialEventsRouter.put("/:specialEventId", async (c) => {
         allowCompanions,
         useFeeCalculation,
         feeTiersJson: JSON.stringify(feeTiers),
+        paymentConfigJson: JSON.stringify(paymentConfig),
         candidateDatesJson: JSON.stringify(candidateDates),
         questionsJson: JSON.stringify(questions),
         resultsVisibility,
@@ -1457,6 +1758,18 @@ liffSpecialEventsRouter.put("/:specialEventId", async (c) => {
           eq(teamSpecialEvents.teamId, existing.teamId)
         )
       );
+
+    if (
+      existingPaymentConfig.paypayQrImageUrl &&
+      existingPaymentConfig.paypayQrImageUrl !== paymentConfig.paypayQrImageUrl
+    ) {
+      await cleanupUnreferencedSpecialEventQrUrls(
+        db,
+        c.env.BUCKET,
+        existing.teamId,
+        [existingPaymentConfig.paypayQrImageUrl]
+      );
+    }
 
     return c.json({
       success: true,
@@ -1543,6 +1856,10 @@ liffSpecialEventsRouter.delete("/:specialEventId", async (c) => {
       );
     }
 
+    const oldQrUrl = sanitizeSpecialEventPaymentConfig(
+      existing.paymentConfigJson
+    ).paypayQrImageUrl;
+
     await db.batch([
       db
         .delete(teamSpecialEventResponses)
@@ -1556,6 +1873,15 @@ liffSpecialEventsRouter.delete("/:specialEventId", async (c) => {
           )
         ),
     ]);
+
+    if (oldQrUrl) {
+      await cleanupUnreferencedSpecialEventQrUrls(
+        db,
+        c.env.BUCKET,
+        existing.teamId,
+        [oldQrUrl]
+      );
+    }
 
     return c.json({ success: true });
   } catch (err: unknown) {
@@ -1863,6 +2189,7 @@ liffSpecialEventsRouter.post("/:specialEventId/respond", async (c) => {
         surveyAnswersJson: JSON.stringify(surveyAnswers),
         comment,
         feePaid: false,
+        paymentStatus: "unpaid",
         updatedByUserId: access.primaryUserId || null,
         updatedByName: updaterName.slice(0, 60),
         updatedAt: now,
@@ -1895,36 +2222,457 @@ liffSpecialEventsRouter.post("/:specialEventId/respond", async (c) => {
   }
 });
 
-interface ToggleFeePaidBody {
+interface ReportPaymentBody {
   teamId?: string;
   householdKey?: string;
-  feePaid?: boolean;
+  action?: "report" | "cancel";
+  paymentMethod?: string;
+  payerNote?: string;
+  reportedByName?: string;
 }
 
 /**
- * PATCH /api/liff/special-events/:specialEventId/fee-paid — 幹事・会計用の集金済チェック更新
+ * POST /api/liff/special-events/:specialEventId/report-payment — 保護者・回答者による支払済申告・申告取消
+ */
+liffSpecialEventsRouter.post("/:specialEventId/report-payment", async (c) => {
+  const specialEventId = (c.req.param("specialEventId") || "").trim();
+
+  try {
+    const body = (await c.req.json()) as ReportPaymentBody;
+    const householdKey = (body.householdKey || "").trim();
+    const action = body.action === "cancel" ? "cancel" : "report";
+
+    if (!householdKey) {
+      return c.json(
+        { success: false, error: "対象世帯・メンバーが指定されていません" },
+        400
+      );
+    }
+
+    if (specialEventId.startsWith("demo-") || body.teamId === "demo-team") {
+      const nowIso = new Date().toISOString();
+      const paymentMethod =
+        action === "cancel"
+          ? null
+          : normalizeSpecialEventPaymentMethod(body.paymentMethod, "paypay");
+      const payerNote =
+        action === "cancel" ? "" : (body.payerNote || "").trim().slice(0, 120);
+      return c.json({
+        success: true,
+        isDemo: true,
+        householdKey,
+        paymentStatus: action === "cancel" ? "unpaid" : "reported",
+        feePaid: false,
+        paymentMethod,
+        payerNote,
+        paymentReportedAt: action === "cancel" ? null : nowIso,
+        paymentReportedByName:
+          action === "cancel"
+            ? null
+            : (body.reportedByName || "保護者").trim().slice(0, 60),
+      });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const db = drizzle(c.env.DB);
+    const existingEvent = await db
+      .select()
+      .from(teamSpecialEvents)
+      .where(eq(teamSpecialEvents.id, specialEventId))
+      .get();
+
+    if (!existingEvent) {
+      return c.json(
+        { success: false, error: "対象のイベントが見つかりません" },
+        404
+      );
+    }
+
+    const reportTodayKey = getTodayJstDateKey();
+    const reportPublishEval = resolveSpecialEventPublishState(
+      {
+        status: normalizeSpecialEventStatus(existingEvent.status),
+        publishDate: existingEvent.publishDate,
+      },
+      reportTodayKey
+    );
+    if (!reportPublishEval.isPubliclyVisible) {
+      return c.json(
+        {
+          success: false,
+          error:
+            reportPublishEval.publishState === "scheduled"
+              ? `このイベントは ${
+                  formatDateKeyToJaLabel(existingEvent.publishDate) ||
+                  existingEvent.publishDate
+                } に公開予定です（公開後に支払申告できます）`
+              : "このイベントは下書き状態のため、まだ支払申告できません",
+        },
+        400
+      );
+    }
+
+    if (existingEvent.status === "archived") {
+      return c.json(
+        {
+          success: false,
+          error: "アーカイブ済みのイベントでは支払申告できません",
+        },
+        400
+      );
+    }
+
+    const existingMode = normalizeSpecialEventMode(existingEvent.mode);
+    if (!existingEvent.useFeeCalculation || existingMode === "date_poll") {
+      return c.json(
+        { success: false, error: "このイベントは集金対象外です" },
+        400
+      );
+    }
+
+    const access = await resolveCallerTeamAccess(c);
+    const respVisibility = normalizeSpecialEventResultsVisibility(
+      existingEvent.resultsVisibility
+    );
+    const respViewerIds =
+      respVisibility === "selected_members"
+        ? normalizeResultViewerMemberIds(existingEvent.resultViewerMemberIdsJson)
+        : [];
+    const respMemberRowsForAccess =
+      respVisibility === "selected_members"
+        ? await db
+            .select({
+              id: teamMembers.id,
+              userId: teamMembers.userId,
+              status: teamMembers.status,
+            })
+            .from(teamMembers)
+            .where(eq(teamMembers.teamId, existingEvent.teamId))
+            .all()
+        : undefined;
+    const respAccess = evaluateSpecialEventResultAccess({
+      resultsVisibility: respVisibility,
+      resultViewerMemberIds: respViewerIds,
+      createdByUserId: existingEvent.createdByUserId,
+      candidateUserIds: access.candidateUserIds,
+      callerMemberIds: resolveCallerMemberIdsFromAccess(
+        access,
+        existingEvent.teamId,
+        respMemberRowsForAccess
+      ),
+      isTeamEventManager: isTeamSpecialEventManager(access, existingEvent.teamId),
+    });
+
+    const isEventManager = respAccess.canManageThisEvent;
+    const reporterName = resolveCallerDisplayName(
+      access,
+      body.reportedByName
+    ).slice(0, 60);
+
+    if (!isEventManager) {
+      const todayKey = getTodayJstDateKey();
+      const [playerRows, memberRows, relationRows, condPeriodRows] =
+        await db.batch([
+          db
+            .select({
+              id: players.id,
+              name: players.name,
+              nameKana: players.nameKana,
+              uniformNumber: players.uniformNumber,
+              userId: players.userId,
+              isActive: players.isActive,
+              conditionStatus: players.conditionStatus,
+            })
+            .from(players)
+            .where(eq(players.teamId, existingEvent.teamId)),
+          db
+            .select({
+              id: teamMembers.id,
+              userId: teamMembers.userId,
+              name: teamMembers.name,
+              nameKana: teamMembers.nameKana,
+              memberType: teamMembers.memberType,
+              role: teamMembers.role,
+              subRoles: teamMembers.subRoles,
+              status: teamMembers.status,
+            })
+            .from(teamMembers)
+            .where(eq(teamMembers.teamId, existingEvent.teamId)),
+          db
+            .select({
+              parentId: parentChildRelations.parentId,
+              childId: parentChildRelations.childId,
+            })
+            .from(parentChildRelations)
+            .where(eq(parentChildRelations.teamId, existingEvent.teamId)),
+          db
+            .select({
+              id: playerConditionPeriods.id,
+              playerId: playerConditionPeriods.playerId,
+              status: playerConditionPeriods.status,
+              startDate: playerConditionPeriods.startDate,
+              endDate: playerConditionPeriods.endDate,
+            })
+            .from(playerConditionPeriods)
+            .where(eq(playerConditionPeriods.teamId, existingEvent.teamId)),
+        ]);
+
+      const condMap = buildConditionMapFromRows(condPeriodRows);
+      const enrichedPlayers = playerRows.map((p) => ({
+        ...p,
+        conditionPeriods: condMap.get(p.id) || [],
+      }));
+      const existingResponseUnit = normalizeSpecialEventResponseUnit(
+        existingEvent.responseUnit,
+        existingMode
+      );
+      const roster = buildTeamResponseUnits({
+        players: enrichedPlayers,
+        teamMembers: memberRows,
+        relations: relationRows,
+        candidateUserIds: access.candidateUserIds,
+        callerUserName: reporterName,
+        dateKey: existingEvent.eventDate || todayKey,
+        todayKey,
+        includeStaff: existingEvent.includeStaff !== false,
+        includePlayers: existingEvent.includePlayers !== false,
+        responseUnit: existingResponseUnit,
+        roleDefinitions: access.getTeamRoleDefinitions?.(existingEvent.teamId),
+      });
+
+      if (
+        roster.myEditableHouseholdKeys.length === 0 ||
+        !roster.myEditableHouseholdKeys.includes(householdKey)
+      ) {
+        return c.json(
+          {
+            success: false,
+            error: "他のご家庭・メンバーの支払状況を更新する権限がありません",
+          },
+          403
+        );
+      }
+    }
+
+    const existingResp = await db
+      .select()
+      .from(teamSpecialEventResponses)
+      .where(
+        and(
+          eq(teamSpecialEventResponses.specialEventId, specialEventId),
+          eq(teamSpecialEventResponses.householdKey, householdKey)
+        )
+      )
+      .get();
+
+    if (!existingResp) {
+      return c.json(
+        {
+          success: false,
+          error: "先に回答を送信してからお支払い申告を行ってください",
+        },
+        400
+      );
+    }
+
+    const currentStatus = normalizeSpecialEventPaymentStatus(
+      existingResp.paymentStatus,
+      existingResp.feePaid
+    );
+    if (currentStatus === "confirmed") {
+      return c.json(
+        {
+          success: false,
+          error: "すでに幹事による受領確認が完了しているため変更できません",
+        },
+        409
+      );
+    }
+
+    const now = new Date();
+    if (action === "cancel") {
+      await db
+        .update(teamSpecialEventResponses)
+        .set({
+          paymentStatus: "unpaid",
+          feePaid: false,
+          paymentMethod: null,
+          payerNote: "",
+          paymentReportedAt: null,
+          paymentReportedByName: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(teamSpecialEventResponses.specialEventId, specialEventId),
+            eq(teamSpecialEventResponses.householdKey, householdKey)
+          )
+        );
+
+      return c.json({
+        success: true,
+        householdKey,
+        paymentStatus: "unpaid" as SpecialEventPaymentStatus,
+        feePaid: false,
+        paymentMethod: null,
+        payerNote: "",
+        paymentReportedAt: null,
+        paymentReportedByName: null,
+      });
+    }
+
+    const paymentConfig = sanitizeSpecialEventPaymentConfig(
+      existingEvent.paymentConfigJson
+    );
+    const hasExplicitMethod =
+      typeof body.paymentMethod === "string" &&
+      body.paymentMethod.trim().length > 0;
+    const paymentMethod = normalizeSpecialEventPaymentMethod(
+      body.paymentMethod,
+      paymentConfig.allowedMethods[0] || "paypay"
+    );
+    if (
+      hasExplicitMethod &&
+      !isEventManager &&
+      !paymentConfig.allowedMethods.includes(paymentMethod)
+    ) {
+      return c.json(
+        {
+          success: false,
+          error: "選択された支払方法はこのイベントでは利用できません",
+        },
+        400
+      );
+    }
+
+    const payerNote = (
+      typeof body.payerNote === "string" ? body.payerNote : ""
+    )
+      .trim()
+      .slice(0, 120);
+    const reportedAtIso = now.toISOString();
+
+    await db
+      .update(teamSpecialEventResponses)
+      .set({
+        paymentStatus: "reported",
+        feePaid: false,
+        paymentMethod,
+        payerNote,
+        paymentReportedAt: now,
+        paymentReportedByName: reporterName,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(teamSpecialEventResponses.specialEventId, specialEventId),
+          eq(teamSpecialEventResponses.householdKey, householdKey)
+        )
+      );
+
+    return c.json({
+      success: true,
+      householdKey,
+      paymentStatus: "reported" as SpecialEventPaymentStatus,
+      feePaid: false,
+      paymentMethod,
+      payerNote,
+      paymentReportedAt: reportedAtIso,
+      paymentReportedByName: reporterName,
+    });
+  } catch (err: unknown) {
+    console.error("[POST /api/liff/special-events/:id/report-payment Error]:", err);
+    return c.json(
+      { success: false, error: "支払申告の保存に失敗しました" },
+      500
+    );
+  }
+});
+
+interface ToggleFeePaidBody {
+  teamId?: string;
+  householdKey?: string;
+  householdKeys?: string[];
+  feePaid?: boolean;
+  paymentStatus?: string;
+  paymentMethod?: string | null;
+  payerNote?: string | null;
+  confirmedByName?: string;
+}
+
+/**
+ * PATCH /api/liff/special-events/:specialEventId/fee-paid — 幹事・会計用の3状態集金更新＆一括受領確認
  */
 liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
   const specialEventId = (c.req.param("specialEventId") || "").trim();
 
   try {
     const body = (await c.req.json()) as ToggleFeePaidBody;
+    const rawHouseholdKeys = Array.isArray(body.householdKeys)
+      ? Array.from(
+          new Set(
+            body.householdKeys
+              .map((k) => (typeof k === "string" ? k.trim() : ""))
+              .filter(Boolean)
+          )
+        ).slice(0, 200)
+      : [];
+    const isBulk = rawHouseholdKeys.length > 0;
     const householdKey = (body.householdKey || "").trim();
-    const feePaid = Boolean(body.feePaid);
 
-    if (!householdKey) {
+    if (!isBulk && !householdKey) {
       return c.json(
         { success: false, error: "対象世帯が指定されていません" },
         400
       );
     }
 
+    const nextStatus: SpecialEventPaymentStatus =
+      body.paymentStatus === "unpaid" ||
+      body.paymentStatus === "reported" ||
+      body.paymentStatus === "confirmed"
+        ? body.paymentStatus
+        : Boolean(body.feePaid)
+        ? "confirmed"
+        : "unpaid";
+
     if (specialEventId.startsWith("demo-") || body.teamId === "demo-team") {
+      const nowIso = new Date().toISOString();
+      const confirmerName = (body.confirmedByName || "幹事").trim().slice(0, 60);
+      if (isBulk) {
+        return c.json({
+          success: true,
+          isDemo: true,
+          householdKeys: rawHouseholdKeys,
+          paymentStatus: "confirmed" as SpecialEventPaymentStatus,
+          feePaid: true,
+          updatedCount: rawHouseholdKeys.length,
+          paymentConfirmedAt: nowIso,
+          paymentConfirmedByName: confirmerName,
+        });
+      }
+      const nextMethod: SpecialEventPaymentMethod | null =
+        nextStatus === "unpaid"
+          ? null
+          : typeof body.paymentMethod === "string" && body.paymentMethod.trim()
+          ? normalizeSpecialEventPaymentMethod(body.paymentMethod)
+          : null;
+      const nextNote =
+        nextStatus === "unpaid"
+          ? ""
+          : typeof body.payerNote === "string"
+          ? body.payerNote.trim().slice(0, 120)
+          : "";
       return c.json({
         success: true,
         isDemo: true,
         householdKey,
-        feePaid,
+        feePaid: nextStatus === "confirmed",
+        paymentStatus: nextStatus,
+        paymentMethod: nextMethod,
+        payerNote: nextNote,
+        paymentConfirmedAt: nextStatus === "confirmed" ? nowIso : null,
+        paymentConfirmedByName: nextStatus === "confirmed" ? confirmerName : null,
       });
     }
 
@@ -1982,11 +2730,175 @@ liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
       );
     }
 
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const confirmerName = resolveCallerDisplayName(
+      access,
+      body.confirmedByName
+    ).slice(0, 60);
+
+    if (isBulk) {
+      const matchedRows = await db
+        .select({ householdKey: teamSpecialEventResponses.householdKey })
+        .from(teamSpecialEventResponses)
+        .where(
+          and(
+            eq(teamSpecialEventResponses.specialEventId, specialEventId),
+            inArray(teamSpecialEventResponses.householdKey, rawHouseholdKeys)
+          )
+        )
+        .all();
+      const matchedKeys = matchedRows.map((r) => r.householdKey);
+
+      if (matchedKeys.length > 0) {
+        await db
+          .update(teamSpecialEventResponses)
+          .set({
+            paymentStatus: "confirmed",
+            feePaid: true,
+            paymentConfirmedAt: now,
+            paymentConfirmedByName: confirmerName,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(teamSpecialEventResponses.specialEventId, specialEventId),
+              inArray(teamSpecialEventResponses.householdKey, matchedKeys)
+            )
+          );
+      }
+
+      return c.json({
+        success: true,
+        householdKeys: matchedKeys,
+        paymentStatus: "confirmed" as SpecialEventPaymentStatus,
+        feePaid: true,
+        updatedCount: matchedKeys.length,
+        paymentConfirmedAt: nowIso,
+        paymentConfirmedByName: confirmerName,
+      });
+    }
+
+    const existingResp = await db
+      .select()
+      .from(teamSpecialEventResponses)
+      .where(
+        and(
+          eq(teamSpecialEventResponses.specialEventId, specialEventId),
+          eq(teamSpecialEventResponses.householdKey, householdKey)
+        )
+      )
+      .get();
+
+    if (!existingResp) {
+      return c.json(
+        { success: false, error: "対象の回答データが見つかりません" },
+        404
+      );
+    }
+
+    const existingMethod: SpecialEventPaymentMethod | null =
+      existingResp.paymentMethod
+        ? normalizeSpecialEventPaymentMethod(existingResp.paymentMethod)
+        : null;
+    const existingNote = (existingResp.payerNote || "").trim().slice(0, 120);
+
+    const resolvedMethod: SpecialEventPaymentMethod | null =
+      nextStatus === "unpaid"
+        ? null
+        : body.paymentMethod === null
+        ? null
+        : typeof body.paymentMethod === "string" && body.paymentMethod.trim()
+        ? normalizeSpecialEventPaymentMethod(body.paymentMethod)
+        : existingMethod;
+    const resolvedNote =
+      nextStatus === "unpaid"
+        ? ""
+        : body.payerNote === null
+        ? ""
+        : typeof body.payerNote === "string"
+        ? body.payerNote.trim().slice(0, 120)
+        : existingNote;
+
+    if (nextStatus === "confirmed") {
+      await db
+        .update(teamSpecialEventResponses)
+        .set({
+          feePaid: true,
+          paymentStatus: "confirmed",
+          paymentMethod: resolvedMethod,
+          payerNote: resolvedNote,
+          paymentConfirmedAt: now,
+          paymentConfirmedByName: confirmerName,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(teamSpecialEventResponses.specialEventId, specialEventId),
+            eq(teamSpecialEventResponses.householdKey, householdKey)
+          )
+        );
+
+      return c.json({
+        success: true,
+        householdKey,
+        feePaid: true,
+        paymentStatus: "confirmed" as SpecialEventPaymentStatus,
+        paymentMethod: resolvedMethod,
+        payerNote: resolvedNote,
+        paymentConfirmedAt: nowIso,
+        paymentConfirmedByName: confirmerName,
+      });
+    }
+
+    if (nextStatus === "reported") {
+      const keptReportedAt = existingResp.paymentReportedAt || now;
+      const keptReportedBy =
+        (existingResp.paymentReportedByName || "").trim() || confirmerName;
+      await db
+        .update(teamSpecialEventResponses)
+        .set({
+          feePaid: false,
+          paymentStatus: "reported",
+          paymentMethod: resolvedMethod,
+          payerNote: resolvedNote,
+          paymentReportedAt: keptReportedAt,
+          paymentReportedByName: keptReportedBy,
+          paymentConfirmedAt: null,
+          paymentConfirmedByName: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(teamSpecialEventResponses.specialEventId, specialEventId),
+            eq(teamSpecialEventResponses.householdKey, householdKey)
+          )
+        );
+
+      return c.json({
+        success: true,
+        householdKey,
+        feePaid: false,
+        paymentStatus: "reported" as SpecialEventPaymentStatus,
+        paymentMethod: resolvedMethod,
+        payerNote: resolvedNote,
+        paymentConfirmedAt: null,
+        paymentConfirmedByName: null,
+      });
+    }
+
     await db
       .update(teamSpecialEventResponses)
       .set({
-        feePaid,
-        updatedAt: new Date(),
+        feePaid: false,
+        paymentStatus: "unpaid",
+        paymentMethod: null,
+        payerNote: "",
+        paymentReportedAt: null,
+        paymentReportedByName: null,
+        paymentConfirmedAt: null,
+        paymentConfirmedByName: null,
+        updatedAt: now,
       })
       .where(
         and(
@@ -1998,7 +2910,12 @@ liffSpecialEventsRouter.patch("/:specialEventId/fee-paid", async (c) => {
     return c.json({
       success: true,
       householdKey,
-      feePaid,
+      feePaid: false,
+      paymentStatus: "unpaid" as SpecialEventPaymentStatus,
+      paymentMethod: null,
+      payerNote: "",
+      paymentConfirmedAt: null,
+      paymentConfirmedByName: null,
     });
   } catch (err: unknown) {
     console.error("[PATCH /api/liff/special-events/:id/fee-paid Error]:", err);
