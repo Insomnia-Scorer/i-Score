@@ -429,5 +429,89 @@ describe("hub-ticker schema & feed builder", () => {
       label: "特別",
     });
   });
+
+  it("emits my-unpaid-sp reminder when closed fee event is unpaid and suppresses it once reported or confirmed", () => {
+    const baseClosedEvent: HubSpecialEventSummary = {
+      id: "sp_closed_fee_1",
+      title: "秋大会打ち上げ",
+      category: "party",
+      mode: "rsvp",
+      groupTitle: null,
+      responseUnit: "household",
+      status: "closed",
+      eventDate: "2026-11-28",
+      eventDateLabel: "11月28日(土)",
+      timeRangeLabel: "18:00〜20:00",
+      location: "駅前会館",
+      interimDeadlineDate: null,
+      interimDeadlineDateLabel: "",
+      deadlineDate: "2026-11-24",
+      deadlineDateLabel: "11/24(火)",
+      totalHeadcount: 18,
+      attendingHouseholdCount: 8,
+      respondedHouseholdCount: 10,
+      activeTargetHouseholdCount: 10,
+      myResponded: true,
+      myOverallState: "attending",
+      myHeadcount: 2,
+      myFeeAmount: 3000,
+      myPaymentStatus: "unpaid",
+      paymentCollectionTiming: "after_deadline",
+      paymentStartDate: "2026-11-26",
+      paymentDueDate: "2026-12-05",
+      paymentPeriodLabel: "11/26(木)〜12/5(土)",
+      isPaymentCollectionOpen: true,
+      useFeeCalculation: true,
+      importantNotice: "",
+      isMyHouseholdTarget: true,
+    };
+
+    const unpaidFeed = buildHubTickerFeed({
+      config: DEFAULT_HUB_TICKER_CONFIG,
+      events: [],
+      specialEvents: [baseClosedEvent],
+      matches: [],
+      serverContext: null,
+      canManage: false,
+      nowDate: fixedNow,
+    });
+
+    const unpaidItem = unpaidFeed.find(
+      (i) => i.id === "my-unpaid-sp:sp_closed_fee_1"
+    );
+    expect(unpaidItem).toBeDefined();
+    expect(unpaidItem?.badgeText).toBe("💰 集金期間中");
+    expect(unpaidItem?.badgeVariant).toBe("warning");
+    expect(unpaidItem?.text).toContain("「秋大会打ち上げ」の集金期間中です");
+    expect(unpaidItem?.text).toContain("¥3,000");
+    expect(unpaidItem?.text).toContain("11/26(木)〜12/5(土)");
+    expect(unpaidItem?.href).toBe("/liff/events?id=sp_closed_fee_1");
+
+    const reportedFeed = buildHubTickerFeed({
+      config: DEFAULT_HUB_TICKER_CONFIG,
+      events: [],
+      specialEvents: [{ ...baseClosedEvent, myPaymentStatus: "reported" }],
+      matches: [],
+      serverContext: null,
+      canManage: false,
+      nowDate: fixedNow,
+    });
+    expect(
+      reportedFeed.find((i) => i.id === "my-unpaid-sp:sp_closed_fee_1")
+    ).toBeUndefined();
+
+    const confirmedFeed = buildHubTickerFeed({
+      config: DEFAULT_HUB_TICKER_CONFIG,
+      events: [],
+      specialEvents: [{ ...baseClosedEvent, myPaymentStatus: "confirmed" }],
+      matches: [],
+      serverContext: null,
+      canManage: false,
+      nowDate: fixedNow,
+    });
+    expect(
+      confirmedFeed.find((i) => i.id === "my-unpaid-sp:sp_closed_fee_1")
+    ).toBeUndefined();
+  });
 });
 

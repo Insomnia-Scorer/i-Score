@@ -6,6 +6,7 @@ import {
   SPECIAL_EVENT_TEMPLATES,
   buildDemoSpecialEventsBundle,
   buildSpecialEventAnnouncementLineText,
+  buildSpecialEventCollectionLineText,
   buildSpecialEventCsvContent,
   buildSpecialEventGroupAnnouncementLineText,
   buildSpecialEventHouseholdsAndSummary,
@@ -17,6 +18,7 @@ import {
   formatSpecialEventCompactDeadline,
   formatSpecialEventMiniCalendarLabels,
   formatSpecialEventNextDeadlineLabel,
+  formatSpecialEventPaymentPeriodLabel,
   formatSpecialEventTargetAudienceSummary,
   formatSpecialEventTickerDeadlineSuffix,
   groupSpecialEventsForDisplay,
@@ -29,6 +31,7 @@ import {
   normalizeSpecialEventResultsVisibility,
   normalizeSurveyQuestions,
   redactSpecialEventForNonViewer,
+  resolveSpecialEventPaymentCollectionState,
   resolveSpecialEventPublishState,
   resolveSpecialEventShareMapUrl,
   resolveVenueSiteLabel,
@@ -2258,5 +2261,522 @@ describe("special-events-schema", () => {
     expect(redacted.summary.cashConfirmedTotal).toBe(0);
     expect(redacted.summary.otherConfirmedTotal).toBe(0);
     expect(redacted.households.map((h) => h.householdKey)).toEqual(["hh_1"]);
+  });
+
+  it("sanitizes paymentCollectionTiming and paymentStartDate and formats payment period labels", () => {
+    expect(DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG.paymentCollectionTiming).toBe(
+      "immediate"
+    );
+    expect(DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG.paymentStartDate).toBeNull();
+
+    const defaults = sanitizeSpecialEventPaymentConfig({});
+    expect(defaults.paymentCollectionTiming).toBe("immediate");
+    expect(defaults.paymentStartDate).toBeNull();
+
+    const valid = sanitizeSpecialEventPaymentConfig({
+      paymentCollectionTiming: "after_deadline",
+      paymentStartDate: "2026-12-10",
+      paymentDueDate: "2026-12-20",
+    });
+    expect(valid.paymentCollectionTiming).toBe("after_deadline");
+    expect(valid.paymentStartDate).toBe("2026-12-10");
+    expect(valid.paymentDueDate).toBe("2026-12-20");
+
+    const invalid = sanitizeSpecialEventPaymentConfig({
+      paymentCollectionTiming: "unknown_mode",
+      paymentStartDate: "2026/12/10",
+    });
+    expect(invalid.paymentCollectionTiming).toBe("immediate");
+    expect(invalid.paymentStartDate).toBeNull();
+
+    // 5 cases for formatSpecialEventPaymentPeriodLabel
+    expect(formatSpecialEventPaymentPeriodLabel(null)).toBeNull();
+    expect(
+      formatSpecialEventPaymentPeriodLabel({
+        paymentStartDate: null,
+        paymentDueDate: null,
+      })
+    ).toBeNull();
+
+    const both = formatSpecialEventPaymentPeriodLabel({
+      paymentStartDate: "2026-12-10",
+      paymentDueDate: "2026-12-20",
+    });
+    expect(both).toBeTruthy();
+    expect(both).toContain("12/10");
+    expect(both).toContain("〜");
+    expect(both).toContain("12/20");
+
+    const startOnly = formatSpecialEventPaymentPeriodLabel({
+      paymentStartDate: "2026-12-10",
+      paymentDueDate: null,
+    });
+    expect(startOnly).toBeTruthy();
+    expect(startOnly).toContain("12/10");
+    expect(startOnly).toContain("〜");
+    expect(startOnly).not.toContain("12/20");
+
+    const dueOnly = formatSpecialEventPaymentPeriodLabel({
+      paymentStartDate: null,
+      paymentDueDate: "2026-12-20",
+    });
+    expect(dueOnly).toBeTruthy();
+    expect(dueOnly).toContain("まで");
+    expect(dueOnly).toContain("12/20");
+    expect(dueOnly).not.toContain("12/10");
+
+    const sameDay = formatSpecialEventPaymentPeriodLabel({
+      paymentStartDate: "2026-12-20",
+      paymentDueDate: "2026-12-20",
+    });
+    expect(sameDay).toBeTruthy();
+    expect(sameDay).toContain("12/20");
+    expect(sameDay).toContain("まで");
+    expect(sameDay).not.toContain("〜");
+  });
+
+  it("resolves payment collection lifecycle states across all 6 phases", () => {
+    const afterDeadlineCfg = sanitizeSpecialEventPaymentConfig({
+      paymentCollectionTiming: "after_deadline",
+      paymentStartDate: "2026-12-10",
+      paymentDueDate: "2026-12-20",
+    });
+    const immediateCfg = sanitizeSpecialEventPaymentConfig({
+      paymentCollectionTiming: "immediate",
+      paymentDueDate: "2026-12-20",
+    });
+
+    // 1. not_applicable
+    expect(
+      resolveSpecialEventPaymentCollectionState({
+        status: "open",
+        publishState: "published",
+        mode: "rsvp",
+        useFeeCalculation: false,
+        paymentConfig: afterDeadlineCfg,
+      }).phase
+    ).toBe("not_applicable");
+    expect(
+      resolveSpecialEventPaymentCollectionState({
+        status: "open",
+        publishState: "published",
+        mode: "date_poll",
+        useFeeCalculation: true,
+        paymentConfig: afterDeadlineCfg,
+      }).canMemberReportPayment
+    ).toBe(false);
+
+    // 2. unpublished
+    const draftState = resolveSpecialEventPaymentCollectionState({
+      status: "draft",
+      publishState: "draft",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: immediateCfg,
+    });
+    expect(draftState.phase).toBe("unpublished");
+    expect(draftState.canMemberReportPayment).toBe(false);
+
+    const scheduledState = resolveSpecialEventPaymentCollectionState({
+      status: "open",
+      publishState: "scheduled",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: immediateCfg,
+    });
+    expect(scheduledState.phase).toBe("unpublished");
+    expect(scheduledState.canMemberReportPayment).toBe(false);
+
+    // 3. open_with_rsvp
+    const openImmediate = resolveSpecialEventPaymentCollectionState({
+      status: "open",
+      publishState: "published",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: immediateCfg,
+    });
+    expect(openImmediate.phase).toBe("open_with_rsvp");
+    expect(openImmediate.canMemberReportPayment).toBe(true);
+    expect(openImmediate.isPostDeadlineCollection).toBe(false);
+    expect(openImmediate.isWaitingForDeadline).toBe(false);
+
+    // 4. waiting_deadline
+    const waitingDeadline = resolveSpecialEventPaymentCollectionState({
+      status: "open",
+      publishState: "published",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: afterDeadlineCfg,
+    });
+    expect(waitingDeadline.phase).toBe("waiting_deadline");
+    expect(waitingDeadline.canMemberReportPayment).toBe(false);
+    expect(waitingDeadline.isPostDeadlineCollection).toBe(false);
+    expect(waitingDeadline.isWaitingForDeadline).toBe(true);
+
+    // 5. collecting
+    const closedAfter = resolveSpecialEventPaymentCollectionState({
+      status: "closed",
+      publishState: "published",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: afterDeadlineCfg,
+    });
+    expect(closedAfter.phase).toBe("collecting");
+    expect(closedAfter.canMemberReportPayment).toBe(true);
+    expect(closedAfter.isPostDeadlineCollection).toBe(true);
+    expect(closedAfter.isWaitingForDeadline).toBe(false);
+
+    // 6. ended
+    const archivedState = resolveSpecialEventPaymentCollectionState({
+      status: "archived",
+      publishState: "published",
+      mode: "rsvp",
+      useFeeCalculation: true,
+      paymentConfig: afterDeadlineCfg,
+    });
+    expect(archivedState.phase).toBe("ended");
+    expect(archivedState.canMemberReportPayment).toBe(false);
+  });
+
+  it("builds collection LINE text, announcement/summary lifecycle text, and Hub summary collection fields", () => {
+    const units = [
+      {
+        householdKey: "hh_1",
+        householdLabel: "鈴木 家",
+        sortKana: "すずき",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m1",
+            name: "鈴木 父",
+            roleGroup: "father" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+      {
+        householdKey: "hh_2",
+        householdLabel: "高橋 家",
+        sortKana: "たかはし",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m2",
+            name: "高橋 母",
+            roleGroup: "mother" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+      {
+        householdKey: "hh_3",
+        householdLabel: "伊藤 家",
+        sortKana: "いとう",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m3",
+            name: "伊藤 コーチ",
+            roleGroup: "staff" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+      {
+        householdKey: "hh_4",
+        householdLabel: "佐藤 家",
+        sortKana: "さとう",
+        sortCategory: "family" as const,
+        isAllOnLeave: false,
+        members: [
+          {
+            entityType: "member" as const,
+            entityId: "m4",
+            name: "佐藤 父",
+            roleGroup: "father" as const,
+            defaultFeeTierId: "adult" as const,
+          },
+        ],
+      },
+    ];
+
+    const paymentCfg = sanitizeSpecialEventPaymentConfig({
+      allowedMethods: ["paypay", "cash"],
+      paypayId: "team_kaikei",
+      paypayLinkUrl: "https://qr.paypay.ne.jp/party123",
+      paymentCollectionTiming: "after_deadline",
+      paymentStartDate: "2026-12-10",
+      paymentDueDate: "2026-12-20",
+    });
+
+    const built = buildSpecialEventHouseholdsAndSummary({
+      units,
+      responseRows: [
+        {
+          id: "r1",
+          specialEventId: "ev_party",
+          householdKey: "hh_1",
+          householdLabel: "鈴木 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m1",
+              name: "鈴木 父",
+              roleGroup: "father",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: true,
+          paymentStatus: "confirmed",
+          paymentMethod: "paypay",
+          updatedByUserId: "u1",
+          updatedByName: "鈴木 父",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "r2",
+          specialEventId: "ev_party",
+          householdKey: "hh_2",
+          householdLabel: "高橋 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m2",
+              name: "高橋 母",
+              roleGroup: "mother",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: false,
+          paymentStatus: "reported",
+          paymentMethod: "paypay",
+          updatedByUserId: "u2",
+          updatedByName: "高橋 母",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "r3",
+          specialEventId: "ev_party",
+          householdKey: "hh_3",
+          householdLabel: "伊藤 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m3",
+              name: "伊藤 コーチ",
+              roleGroup: "staff",
+              status: "present",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: false,
+          paymentStatus: "unpaid",
+          paymentMethod: null,
+          updatedByUserId: "u3",
+          updatedByName: "伊藤 コーチ",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+        {
+          id: "r4",
+          specialEventId: "ev_party",
+          householdKey: "hh_4",
+          householdLabel: "佐藤 家",
+          memberEntriesJson: JSON.stringify([
+            {
+              entityType: "member",
+              entityId: "m4",
+              name: "佐藤 父",
+              roleGroup: "father",
+              status: "absent",
+              feeTierId: "adult",
+            },
+          ]),
+          companionsJson: "[]",
+          dateVotesJson: "[]",
+          surveyAnswersJson: "{}",
+          comment: "",
+          feePaid: false,
+          paymentStatus: "unpaid",
+          paymentMethod: null,
+          updatedByUserId: "u4",
+          updatedByName: "佐藤 父",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+      ],
+      mode: "rsvp",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: [...DEFAULT_SPECIAL_EVENT_FEE_TIERS],
+      candidateDates: [],
+      questions: [],
+      paymentConfig: paymentCfg,
+    });
+
+    const adultTier = DEFAULT_SPECIAL_EVENT_FEE_TIERS.find(
+      (t) => t.id === "adult"
+    )!;
+    const hh1 = built.households.find((h) => h.householdKey === "hh_1")!;
+
+    const closedDetail: SpecialEventDetailItem = {
+      id: "ev_party",
+      teamId: "team-1",
+      title: "納会",
+      groupTitle: null,
+      category: "party",
+      mode: "rsvp",
+      responseUnit: "household",
+      status: "closed",
+      publishDate: null,
+      publishDateLabel: null,
+      publishState: "published",
+      eventDate: "2026-12-27",
+      eventDateLabel: "12月27日(日)",
+      startTime: "18:00",
+      endTime: "20:00",
+      timeRangeLabel: "18:00〜20:00",
+      location: "会館",
+      locationUrl: "",
+      venueSiteUrl: "",
+      interimDeadlineDate: null,
+      interimDeadlineDateLabel: null,
+      deadlineDate: "2026-12-08",
+      deadlineDateLabel: "12月8日(火)",
+      description: "",
+      importantNotice: "",
+      includeStaff: true,
+      includePlayers: true,
+      allowCompanions: false,
+      useFeeCalculation: true,
+      feeTiers: [...DEFAULT_SPECIAL_EVENT_FEE_TIERS],
+      paymentConfig: paymentCfg,
+      candidateDates: [],
+      questions: [],
+      resultsVisibility: "managers_only",
+      resultViewerMemberIds: [],
+      resultViewerNames: [],
+      resultViewerCount: 0,
+      canViewResults: true,
+      canManageThisEvent: true,
+      createdByUserId: null,
+      createdByName: null,
+      canDelete: false,
+      isMyHouseholdTarget: true,
+      myHouseholdResponse: hh1,
+      myEditableHouseholdKeys: ["hh_1"],
+      myRespondedCount: 1,
+      myEditableCount: 1,
+      households: built.households,
+      summary: built.summary,
+    };
+
+    const collectionText = buildSpecialEventCollectionLineText({
+      event: closedDetail,
+      teamName: "川崎中央リトルシニア",
+      pageUrl: "https://example.com/liff/events?id=ev_party",
+      includeUnpaidList: true,
+    });
+    expect(collectionText).toContain("納会");
+    expect(collectionText).toContain("12/10");
+    expect(collectionText).toContain("12/20");
+    expect(collectionText).toContain("team_kaikei");
+    expect(collectionText).toContain("https://qr.paypay.ne.jp/party123");
+    expect(collectionText).toContain("https://example.com/liff/events?id=ev_party");
+    expect(collectionText).toContain("伊藤 家");
+    expect(collectionText).not.toContain("鈴木 家");
+    expect(collectionText).not.toContain("高橋 家");
+    expect(collectionText).not.toContain("佐藤 家");
+
+    const collectionTextNoUnpaid = buildSpecialEventCollectionLineText({
+      event: closedDetail,
+      teamName: "川崎中央リトルシニア",
+      includeUnpaidList: false,
+    });
+    expect(collectionTextNoUnpaid).not.toContain("伊藤 家");
+
+    const redactedNonViewer = redactSpecialEventForNonViewer({
+      ...closedDetail,
+      canViewResults: false,
+      canManageThisEvent: false,
+    });
+    const collectionRedacted = buildSpecialEventCollectionLineText({
+      event: redactedNonViewer,
+      teamName: "川崎中央リトルシニア",
+      includeUnpaidList: true,
+    });
+    expect(collectionRedacted).not.toContain("伊藤 家");
+
+    const announceText = buildSpecialEventAnnouncementLineText({
+      event: { ...closedDetail, status: "open" },
+      teamName: "川崎中央リトルシニア",
+      pageUrl: "https://example.com/liff/events?id=ev_party",
+    });
+    expect(announceText).toContain("支払期限");
+    expect(announceText).toContain("12/10");
+    expect(announceText).toContain("12/20");
+
+    const summaryClosed = buildSpecialEventSummaryLineText({
+      event: closedDetail,
+      teamName: "川崎中央リトルシニア",
+    });
+    expect(summaryClosed).toContain("集金");
+
+    const summaryArchived = buildSpecialEventSummaryLineText({
+      event: { ...closedDetail, status: "archived" },
+      teamName: "川崎中央リトルシニア",
+    });
+    expect(summaryArchived).toContain("終了");
+
+    const hubClosed = toHubSpecialEventSummary(closedDetail);
+    expect(hubClosed.paymentCollectionTiming).toBe("after_deadline");
+    expect(hubClosed.paymentStartDate).toBe("2026-12-10");
+    expect(hubClosed.paymentDueDate).toBe("2026-12-20");
+    expect(hubClosed.paymentPeriodLabel).toContain("12/10");
+    expect(hubClosed.paymentPeriodLabel).toContain("12/20");
+    expect(hubClosed.isPaymentCollectionOpen).toBe(true);
+    expect(hubClosed.myPaymentStatus).toBe("confirmed");
+
+    const hubWaiting = toHubSpecialEventSummary({
+      ...closedDetail,
+      status: "open",
+    });
+    expect(hubWaiting.isPaymentCollectionOpen).toBe(false);
+
+    // Multi-household payment aggregation: confirmed + unpaid => remaining unpaid balance & unpaid status
+    const hubMultiUnpaid = toHubSpecialEventSummary({
+      ...closedDetail,
+      myEditableHouseholdKeys: ["hh_1", "hh_3"],
+    });
+    expect(hubMultiUnpaid.myFeeAmount).toBe(adultTier.amount);
+    expect(hubMultiUnpaid.myPaymentStatus).toBe("unpaid");
+
+    // Multi-household payment aggregation: confirmed + reported => full payable total & reported status
+    const hubMultiReported = toHubSpecialEventSummary({
+      ...closedDetail,
+      myEditableHouseholdKeys: ["hh_1", "hh_2"],
+    });
+    expect(hubMultiReported.myFeeAmount).toBe(adultTier.amount * 2);
+    expect(hubMultiReported.myPaymentStatus).toBe("reported");
   });
 });

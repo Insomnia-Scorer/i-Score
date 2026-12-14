@@ -1011,6 +1011,31 @@ export function buildHubTickerFeed(
         href: `/liff/events?id=${encodeURIComponent(unansweredSpecial.id)}`,
       });
     }
+
+    // 3-D. 集金期間中の未払い特別行事リマインド
+    const unpaidClosedSpecial = specialEvents.find(
+      (sp) =>
+        sp.status === "closed" &&
+        sp.useFeeCalculation &&
+        sp.mode !== "date_poll" &&
+        sp.isMyHouseholdTarget !== false &&
+        (sp.myFeeAmount ?? 0) > 0 &&
+        sp.myPaymentStatus === "unpaid"
+    );
+    if (unpaidClosedSpecial) {
+      const periodText = unpaidClosedSpecial.paymentPeriodLabel
+        ? `・集金期間：${unpaidClosedSpecial.paymentPeriodLabel}`
+        : "";
+      const amountText = (unpaidClosedSpecial.myFeeAmount ?? 0).toLocaleString();
+      items.push({
+        id: `my-unpaid-sp:${unpaidClosedSpecial.id}`,
+        category: "my_reminder",
+        badgeText: "💰 集金期間中",
+        badgeVariant: "warning",
+        text: `「${unpaidClosedSpecial.title}」の集金期間中です（¥${amountText}${periodText}）`,
+        href: `/liff/events?id=${encodeURIComponent(unpaidClosedSpecial.id)}`,
+      });
+    }
   }
 
   // =========================================================

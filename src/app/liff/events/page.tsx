@@ -75,6 +75,7 @@ import {
   groupSpecialEventsForDisplay,
   hasPayPayDestinationConfigured,
   resolveHouseholdSortKana,
+  resolveSpecialEventPaymentCollectionState,
   resolveSpecialEventPublishState,
   sanitizeSpecialEventPaymentConfig,
   type RawSpecialEventResponseRow,
@@ -84,6 +85,7 @@ import {
   type SpecialEventPaymentMethod,
   type SpecialEventPaymentStatus,
   type SpecialEventResponseUnit,
+  type SpecialEventStatus,
   type SpecialEventViewerCandidate,
   type TeamHouseholdUnit,
 } from "@/lib/liff/special-events-schema";
@@ -434,11 +436,14 @@ function LiffSpecialEventsContent() {
   const [loadError, setLoadError] = useState<boolean>(false);
 
   const [tabFilter, setTabFilter] = useState<
-    "open" | "unpublished" | "all" | "closed"
+    "open" | "closed" | "archived" | "unpublished" | "all"
   >("open");
   const [quickUpdatingEventId, setQuickUpdatingEventId] = useState<string | null>(
     null
   );
+  const [confirmArchiveEventId, setConfirmArchiveEventId] = useState<
+    string | null
+  >(null);
   const [reportingPaymentKey, setReportingPaymentKey] = useState<string | null>(
     null
   );
@@ -491,6 +496,11 @@ function LiffSpecialEventsContent() {
   const [summaryModalEventId, setSummaryModalEventId] = useState<string | null>(
     null
   );
+  const [summaryModalInitialTab, setSummaryModalInitialTab] = useState<
+    "households" | "breakdown" | "share"
+  >("households");
+  const [summaryModalInitialShareTemplate, setSummaryModalInitialShareTemplate] =
+    useState<"announce" | "collection" | "summary" | undefined>(undefined);
   const [finalizingEventId, setFinalizingEventId] = useState<string | null>(
     null
   );
@@ -498,6 +508,7 @@ function LiffSpecialEventsContent() {
   const hasLoadedRef = useRef<boolean>(Boolean(initialCached));
   const prevTeamIdRef = useRef<string>(activeTeamId);
   const didAutoFocusRef = useRef<string>("");
+  const didAutoInitTabRef = useRef<boolean>(false);
   const suppressInvalidationReloadUntilRef = useRef<number>(0);
 
   const effectiveCanEdit =
@@ -564,6 +575,8 @@ function LiffSpecialEventsContent() {
   useEffect(() => {
     if (prevTeamIdRef.current !== activeTeamId) {
       prevTeamIdRef.current = activeTeamId;
+      didAutoInitTabRef.current = false;
+      setConfirmArchiveEventId(null);
       const cached = peekLiffApiCache<SpecialEventsApiResponse>(
         buildSpecialEventsUrl(activeTeamId, activeUserName)
       );
@@ -634,20 +647,23 @@ function LiffSpecialEventsContent() {
     if (!target) return;
     didAutoFocusRef.current = focusEventId;
     if (
-      (target.status !== "open" || target.publishState !== "published") &&
-      tabFilter === "open"
+      target.status === "draft" ||
+      target.publishState === "draft" ||
+      target.publishState === "scheduled"
     ) {
-      setTabFilter(
-        target.publishState === "draft" || target.publishState === "scheduled"
-          ? "unpublished"
-          : "all"
-      );
+      setTabFilter("unpublished");
+    } else if (target.status === "closed") {
+      setTabFilter("closed");
+    } else if (target.status === "archived") {
+      setTabFilter("archived");
+    } else {
+      setTabFilter("open");
     }
     requestAnimationFrame(() => {
       const el = document.getElementById(`spev-card-${focusEventId}`);
       el?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-  }, [events, focusEventId, tabFilter]);
+  }, [events, focusEventId]);
 
   const openEventsCount = useMemo(
     () =>
@@ -667,21 +683,63 @@ function LiffSpecialEventsContent() {
     [events]
   );
   const closedEventsCount = useMemo(
+    () => events.filter((e) => e.status === "closed").length,
+    [events]
+  );
+  const archivedEventsCount = useMemo(
+    () => events.filter((e) => e.status === "archived").length,
+    [events]
+  );
+  const myUnpaidClosedCount = useMemo(
     () =>
-      events.filter((e) => e.status === "closed" || e.status === "archived")
-        .length,
+      events.filter((ev) => {
+        if (
+          ev.status !== "closed" ||
+          !ev.useFeeCalculation ||
+          ev.mode === "date_poll"
+        ) {
+          return false;
+        }
+        const myResp = ev.myHouseholdResponse;
+        const editableSet = new Set(
+          ev.myEditableHouseholdKeys && ev.myEditableHouseholdKeys.length > 0
+            ? ev.myEditableHouseholdKeys
+            : myResp
+            ? [myResp.householdKey]
+            : []
+        );
+        return ev.households.some(
+          (hh) =>
+            editableSet.has(hh.householdKey) &&
+            hh.hasResponded &&
+            hh.totalFeeAmount > 0 &&
+            hh.paymentStatus === "unpaid" &&
+            (ev.mode === "survey" || hh.overallState === "attending")
+        );
+      }).length,
     [events]
   );
 
+  useEffect(() => {
+    if (!hasLoaded || didAutoInitTabRef.current || focusEventId) return;
+    if (events.length === 0) return;
+    didAutoInitTabRef.current = true;
+    if (openEventsCount === 0 && closedEventsCount > 0) {
+      setTabFilter("closed");
+    }
+  }, [
+    closedEventsCount,
+    events.length,
+    focusEventId,
+    hasLoaded,
+    openEventsCount,
+  ]);
+
   const displayedEvents = useMemo(() => {
     if (tabFilter === "open") {
-      const openList = events.filter(
+      return events.filter(
         (e) => e.status === "open" && e.publishState === "published"
       );
-      return openList.length > 0 ||
-        (closedEventsCount === 0 && unpublishedEventsCount === 0)
-        ? openList
-        : events;
     }
     if (tabFilter === "unpublished") {
       return events.filter(
@@ -692,12 +750,13 @@ function LiffSpecialEventsContent() {
       );
     }
     if (tabFilter === "closed") {
-      return events.filter(
-        (e) => e.status === "closed" || e.status === "archived"
-      );
+      return events.filter((e) => e.status === "closed");
+    }
+    if (tabFilter === "archived") {
+      return events.filter((e) => e.status === "archived");
     }
     return events;
-  }, [closedEventsCount, events, tabFilter, unpublishedEventsCount]);
+  }, [events, tabFilter]);
 
   const existingGroupTitles = useMemo(() => {
     const seen = new Set<string>();
@@ -1098,7 +1157,11 @@ function LiffSpecialEventsContent() {
         savedPubEval.publishState === "scheduled"
       ) {
         setTabFilter("unpublished");
-      } else if (payload.status === "open" && tabFilter === "unpublished") {
+      } else if (payload.status === "closed") {
+        setTabFilter("closed");
+      } else if (payload.status === "archived") {
+        setTabFilter("archived");
+      } else if (payload.status === "open" && tabFilter !== "all") {
         setTabFilter("open");
       }
 
@@ -1139,15 +1202,18 @@ function LiffSpecialEventsContent() {
     }
   };
 
-  // ワンタップ即時公開 / 下書きに戻す
-  const handleQuickPublishAction = async (
+  // ワンタップステータス切替（公開 / 回答締切・集金期間へ / 回答受付再開 / 終了）
+  const handleQuickStatusChange = async (
     ev: SpecialEventDetailItem,
-    action: "publish_now" | "to_draft"
+    nextStatus: SpecialEventStatus,
+    options?: { clearPublishDate?: boolean }
   ) => {
     setQuickUpdatingEventId(ev.id);
+    setConfirmArchiveEventId(null);
     try {
-      const nextStatus = action === "publish_now" ? "open" : "draft";
-      const nextPublishDate = action === "publish_now" ? null : ev.publishDate;
+      const nextPublishDate = options?.clearPublishDate
+        ? null
+        : ev.publishDate;
 
       suppressInvalidationReloadUntilRef.current = Date.now() + 3_000;
       const res = await fetch(
@@ -1170,10 +1236,10 @@ function LiffSpecialEventsContent() {
         toast.error(
           formatSpecialEventApiFailureMessage(
             parsed,
-            "公開設定の変更に失敗しました"
+            "ステータスの変更に失敗しました"
           )
         );
-        if (action === "publish_now") {
+        if (options?.clearPublishDate && nextStatus === "open") {
           setEditingEvent(ev);
           setEditorInitialMode(ev.mode);
           setEditorInitialGroupTitle(ev.groupTitle);
@@ -1183,6 +1249,19 @@ function LiffSpecialEventsContent() {
       }
 
       if (json.isDemo || activeTeamId === "demo-team") {
+        const nowParts = new Intl.DateTimeFormat("ja-JP", {
+          timeZone: "Asia/Tokyo",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).formatToParts(new Date());
+        const nowKey = `${nowParts.find((p) => p.type === "year")?.value || "2026"}-${
+          nowParts.find((p) => p.type === "month")?.value || "01"
+        }-${nowParts.find((p) => p.type === "day")?.value || "01"}`;
+        const nextPubEval = resolveSpecialEventPublishState(
+          { status: nextStatus, publishDate: nextPublishDate },
+          nowKey
+        );
         setEvents((prev) =>
           prev.map((item) => {
             if (item.id !== ev.id) return item;
@@ -1191,7 +1270,7 @@ function LiffSpecialEventsContent() {
               status: nextStatus,
               publishDate: nextPublishDate,
               publishDateLabel: formatDateKeyToJaLabel(nextPublishDate),
-              publishState: action === "publish_now" ? "published" : "draft",
+              publishState: nextPubEval.publishState,
             };
           })
         );
@@ -1199,19 +1278,45 @@ function LiffSpecialEventsContent() {
         await loadEvents(true);
       }
 
-      if (action === "publish_now") {
-        setTabFilter("open");
-        toast.success(`「${ev.title}」をチーム全員へ公開しました！`);
+      if (nextStatus === "open") {
+        if (tabFilter !== "all") setTabFilter("open");
+        toast.success(
+          ev.status === "closed" || ev.status === "archived"
+            ? `「${ev.title}」の回答受付を再開しました！`
+            : `「${ev.title}」をチーム全員へ公開しました！`
+        );
+      } else if (nextStatus === "closed") {
+        if (tabFilter !== "all") setTabFilter("closed");
+        toast.success(
+          ev.useFeeCalculation && ev.mode !== "date_poll"
+            ? `「${ev.title}」の回答を締切り、集金期間に切り替えました！`
+            : `「${ev.title}」の回答受付を締め切りました`
+        );
+      } else if (nextStatus === "archived") {
+        if (tabFilter !== "all") setTabFilter("archived");
+        toast.success(`「${ev.title}」を終了にしました`);
       } else {
         setTabFilter("unpublished");
         toast.success(`「${ev.title}」を下書き（非公開）に戻しました`);
       }
     } catch (err) {
-      console.error("[SpecialEvents] handleQuickPublishAction failed:", err);
+      console.error("[SpecialEvents] handleQuickStatusChange failed:", err);
       toast.error(normalizeClientFetchErrorMessage(err));
     } finally {
       setQuickUpdatingEventId(null);
     }
+  };
+
+  const requestArchiveEvent = (ev: SpecialEventDetailItem) => {
+    const remaining =
+      ev.useFeeCalculation && ev.mode !== "date_poll"
+        ? Math.max(0, ev.summary.expectedFeeTotal - ev.summary.paidFeeTotal)
+        : 0;
+    if (remaining > 0) {
+      setConfirmArchiveEventId(ev.id);
+      return;
+    }
+    void handleQuickStatusChange(ev, "archived");
   };
 
   // イベント削除
@@ -1334,8 +1439,17 @@ function LiffSpecialEventsContent() {
         (updatedHh?.totalFeeAmount || 0) > 0 &&
         updatedHh?.paymentStatus === "unpaid"
       ) {
+        const respCollectionEval = resolveSpecialEventPaymentCollectionState({
+          status: respondingEvent.status,
+          publishState: respondingEvent.publishState,
+          mode: respondingEvent.mode,
+          useFeeCalculation: respondingEvent.useFeeCalculation,
+          paymentConfig: respondingEvent.paymentConfig,
+        });
         toast.success(
-          `${payload.householdLabel}の回答を保存しました。カード内のPayPay/集金パネルから支払い申告できます`
+          respCollectionEval.isWaitingForDeadline
+            ? `${payload.householdLabel}の回答を保存しました。回答締切後の集金期間にお支払いください`
+            : `${payload.householdLabel}の回答を保存しました。カード内のPayPay/集金パネルから支払い申告できます`
         );
       } else {
         toast.success(`${payload.householdLabel}の回答を保存しました！`);
@@ -1931,6 +2045,47 @@ function LiffSpecialEventsContent() {
         : Boolean(myResp?.hasResponded);
     const isSurveyExpanded = Boolean(expandedSurveyMap[ev.id]);
     const isFocused = focusEventId === ev.id;
+    const paymentCfg = sanitizeSpecialEventPaymentConfig(ev.paymentConfig);
+    const collectionEval = resolveSpecialEventPaymentCollectionState({
+      status: ev.status,
+      publishState: ev.publishState,
+      mode: ev.mode,
+      useFeeCalculation: ev.useFeeCalculation,
+      paymentConfig: paymentCfg,
+    });
+    const isFeeEvent = ev.useFeeCalculation && !isPoll;
+    const isDeadlinePassedWhileOpen =
+      !isUnpublished &&
+      ev.status === "open" &&
+      Boolean(ev.deadlineDate && ev.deadlineDate < todayJstKey);
+    const editableSetForCard = new Set(
+      ev.myEditableHouseholdKeys && ev.myEditableHouseholdKeys.length > 0
+        ? ev.myEditableHouseholdKeys
+        : myResp
+        ? [myResp.householdKey]
+        : []
+    );
+    const myPayableTargets =
+      isFeeEvent && !isUnpublished
+        ? ev.households.filter(
+            (hh) =>
+              editableSetForCard.has(hh.householdKey) &&
+              hh.hasResponded &&
+              hh.totalFeeAmount > 0 &&
+              (isSurvey || hh.overallState === "attending")
+          )
+        : [];
+    const myUnpaidFeeSum = myPayableTargets
+      .filter((hh) => hh.paymentStatus === "unpaid")
+      .reduce((sum, hh) => sum + Math.max(0, hh.totalFeeAmount), 0);
+    const myHasUnpaid = myUnpaidFeeSum > 0;
+    const myHasReported = myPayableTargets.some(
+      (hh) => hh.paymentStatus === "reported"
+    );
+    const isConfirmingArchiveThis = confirmArchiveEventId === ev.id;
+    const uncollectedAmount = isFeeEvent
+      ? Math.max(0, ev.summary.expectedFeeTotal - ev.summary.paidFeeTotal)
+      : 0;
     const responseRatio =
       canViewResults && ev.summary.activeTargetHouseholdCount > 0
         ? Math.min(
@@ -1965,6 +2120,10 @@ function LiffSpecialEventsContent() {
               ? "border-slate-500"
               : isScheduled
               ? "border-sky-500"
+              : ev.status === "archived"
+              ? "border-slate-600"
+              : ev.status === "closed"
+              ? "border-amber-500"
               : isSurvey
               ? "border-primary"
               : isPoll
@@ -2037,11 +2196,8 @@ function LiffSpecialEventsContent() {
                   {visMeta.icon} {visMeta.shortLabel}
                 </span>
               )}
-              {ev.useFeeCalculation &&
-                ev.mode !== "date_poll" &&
-                (sanitizeSpecialEventPaymentConfig(
-                  ev.paymentConfig
-                ).allowedMethods.includes("paypay") ? (
+              {isFeeEvent &&
+                (paymentCfg.allowedMethods.includes("paypay") ? (
                   <span className="px-2 py-0.5 rounded-md bg-[#FF0033] text-white text-[10px] font-black">
                     📱 PayPay対応
                   </span>
@@ -2064,19 +2220,38 @@ function LiffSpecialEventsContent() {
                 </span>
               ) : ev.status === "closed" ? (
                 <span className="px-2 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[10px] font-black">
-                  締切済
+                  {isFeeEvent ? "💰 締切・集金中" : "🔒 回答締切"}
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-md bg-slate-700 text-slate-200 text-[10px] font-black">
-                  終了
+                  📦 終了
                 </span>
               )}
             </div>
 
-            {/* 自分の世帯・家族の回答ステータスバッジ（公開済みのみ） */}
+            {/* 自分の世帯・家族の回答／支払いステータスバッジ（公開済みのみ） */}
             {isUnpublished ? (
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black border bg-slate-800 text-slate-300 border-slate-700">
                 🔒 管理者・作成者のみ表示
+              </span>
+            ) : ev.status === "closed" &&
+              isFeeEvent &&
+              myPayableTargets.length > 0 ? (
+              <span
+                className={cn(
+                  "px-2.5 py-0.5 rounded-full text-[10px] font-black border tabular-nums",
+                  myHasUnpaid
+                    ? "bg-amber-500 text-slate-950 border-amber-400"
+                    : myHasReported
+                    ? "bg-sky-500/20 text-sky-200 border-sky-400/40"
+                    : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                )}
+              >
+                {myHasUnpaid
+                  ? `💰 要支払 ¥${myUnpaidFeeSum.toLocaleString()}`
+                  : myHasReported
+                  ? "⏳ 支払申告済"
+                  : "✅ 支払確認済"}
               </span>
             ) : ev.isMyHouseholdTarget && myResp ? (
               <span
@@ -2187,7 +2362,11 @@ function LiffSpecialEventsContent() {
                   <button
                     type="button"
                     disabled={isQuickUpdating}
-                    onClick={() => void handleQuickPublishAction(ev, "publish_now")}
+                    onClick={() =>
+                      void handleQuickStatusChange(ev, "open", {
+                        clearPublishDate: true,
+                      })
+                    }
                     className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary/90 disabled:opacity-60 text-primary-foreground text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shadow-2xs"
                   >
                     {isQuickUpdating ? (
@@ -2201,13 +2380,160 @@ function LiffSpecialEventsContent() {
                     <button
                       type="button"
                       disabled={isQuickUpdating}
-                      onClick={() => void handleQuickPublishAction(ev, "to_draft")}
+                      onClick={() => void handleQuickStatusChange(ev, "draft")}
                       className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted disabled:opacity-60 text-foreground text-[11px] font-black cursor-pointer"
                     >
                       下書きに戻す
                     </button>
                   )}
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* 公開中で回答期限経過時の締切切替ガイド（管理者・作成者のみ） */}
+          {isDeadlinePassedWhileOpen && canManageThis && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-black text-amber-900 dark:text-amber-200">
+                  ⏰ 最終回答期限（{ev.deadlineDateLabel || ev.deadlineDate}）が経過しました
+                </p>
+                <p className="text-[10.5px] font-bold text-amber-900/85 dark:text-amber-200/85 leading-relaxed">
+                  {isFeeEvent
+                    ? "回答がそろったら「回答を締切る（集金期間へ）」を押して、集金期間に切り替えられます。"
+                    : "回答がそろったら「回答を締切る」へ切り替えられます。"}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isQuickUpdating}
+                onClick={() => void handleQuickStatusChange(ev, "closed")}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shadow-2xs"
+              >
+                {isQuickUpdating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isFeeEvent
+                    ? "回答を締切る（集金期間へ）"
+                    : "回答を締切る"}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {/* 締切・集金期間中バナー */}
+          {!isUnpublished && ev.status === "closed" && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/8 p-3 space-y-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-black text-amber-900 dark:text-amber-200">
+                  {isFeeEvent
+                    ? "💰 回答締切済・集金期間中"
+                    : "🔒 回答受付は締め切りました"}
+                </p>
+                <p className="text-[10.5px] font-bold text-muted-foreground leading-relaxed tabular-nums">
+                  {isFeeEvent
+                    ? collectionEval.collectionPeriodLabel
+                      ? `集金期間: ${collectionEval.collectionPeriodLabel} ／ ご参加・お申し込みの方は下のパネルからPayPay送金・支払申告してください`
+                      : "ご参加・お申し込みの方は下のパネルからPayPay送金・支払申告してください（回答内容の変更は幹事へご連絡ください）"
+                    : "一般メンバーの回答変更をロックしています（修正が必要な場合は幹事へご連絡ください）"}
+                </p>
+              </div>
+
+              {canManageThis && (
+                isConfirmingArchiveThis ? (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 space-y-2">
+                    <p className="text-[11px] font-black text-rose-800 dark:text-rose-200 tabular-nums">
+                      ⚠️ 未受領が ¥{uncollectedAmount.toLocaleString()} 残っています。終了にしますか？
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isQuickUpdating}
+                        onClick={() => void handleQuickStatusChange(ev, "archived")}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-[11px] font-black cursor-pointer"
+                      >
+                        終了を確定
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isQuickUpdating}
+                        onClick={() => setConfirmArchiveEventId(null)}
+                        className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-[11px] font-black cursor-pointer"
+                      >
+                        戻る
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={isQuickUpdating}
+                      onClick={() => requestArchiveEvent(ev)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0f172a] hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>📦</span>
+                      <span>
+                        {isFeeEvent ? "集金完了・終了にする" : "終了にする"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isQuickUpdating}
+                      onClick={() => void handleQuickStatusChange(ev, "open")}
+                      className="px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted disabled:opacity-60 text-foreground text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>🔓</span>
+                      <span>回答受付を再開</span>
+                    </button>
+                    {isFeeEvent && canViewResults && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSummaryModalInitialTab("share");
+                          setSummaryModalInitialShareTemplate("collection");
+                          setSummaryModalEventId(ev.id);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#06C755] hover:bg-[#05b34c] text-white text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>集金リマインドをLINE送信</span>
+                      </button>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
+          )}
+
+          {/* 終了済みバナー */}
+          {!isUnpublished && ev.status === "archived" && (
+            <div className="rounded-xl border border-border bg-muted/45 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-black text-foreground">
+                  📦 この行事・アンケートは終了しました
+                </p>
+                <p className="text-[10.5px] font-bold text-muted-foreground">
+                  {isFeeEvent
+                    ? "行事・集金ともに完了しています。"
+                    : "過去の履歴として保存されています。"}
+                </p>
+              </div>
+              {canManageThis && (
+                <button
+                  type="button"
+                  disabled={isQuickUpdating}
+                  onClick={() => void handleQuickStatusChange(ev, "closed")}
+                  className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted disabled:opacity-60 text-foreground text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <span>↩️</span>
+                  <span>
+                    {isFeeEvent ? "締切・集金中へ戻す" : "締切済へ戻す"}
+                  </span>
+                </button>
               )}
             </div>
           )}
@@ -2378,6 +2704,22 @@ function LiffSpecialEventsContent() {
                 ⏰ 最終回答期限: {ev.deadlineDateLabel} まで
               </span>
             )}
+            {isFeeEvent && collectionEval.collectionPeriodLabel ? (
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 font-black tabular-nums">
+                💰{" "}
+                {paymentCfg.paymentStartDate && paymentCfg.paymentDueDate
+                  ? "集金期間"
+                  : paymentCfg.paymentStartDate
+                  ? "集金開始"
+                  : "支払期限"}
+                : {collectionEval.collectionPeriodLabel}
+              </span>
+            ) : isFeeEvent &&
+              paymentCfg.paymentCollectionTiming === "after_deadline" ? (
+              <span className="px-2.5 py-1 rounded-lg bg-sky-500/12 text-sky-800 dark:text-sky-300 border border-sky-500/30 font-black">
+                💰 締切後に集金開始
+              </span>
+            ) : null}
             {ev.mode === "rsvp" &&
               ev.useFeeCalculation &&
               ev.feeTiers
@@ -2674,7 +3016,11 @@ function LiffSpecialEventsContent() {
               <button
                 type="button"
                 disabled={!canManageThis || isQuickUpdating}
-                onClick={() => void handleQuickPublishAction(ev, "publish_now")}
+                onClick={() =>
+                  void handleQuickStatusChange(ev, "open", {
+                    clearPublishDate: true,
+                  })
+                }
                 className="h-11 px-4 rounded-xl bg-primary hover:bg-primary/90 active:scale-[0.99] disabled:opacity-50 text-primary-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
               >
                 {isQuickUpdating ? (
@@ -2686,97 +3032,179 @@ function LiffSpecialEventsContent() {
               </button>
             </div>
           ) : (
-            <div
-              className={cn(
-                "grid gap-2 pt-1",
-                canViewResults ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"
-              )}
-            >
-              <button
-                type="button"
-                disabled={
-                  !effectiveCanRespond ||
-                  (!ev.isMyHouseholdTarget && !canManageThis) ||
-                  ev.households.length === 0
-                }
-                onClick={() => {
-                  setRespondingEventId(ev.id);
-                  setRespondingHouseholdKey(
-                    myResp?.householdKey ||
-                      ev.myEditableHouseholdKeys?.[0] ||
-                      ev.households[0]?.householdKey ||
-                      myHouseholdKey
-                  );
-                }}
-                className="h-11 px-4 rounded-xl bg-primary hover:bg-primary/90 active:scale-[0.99] disabled:opacity-50 text-primary-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {!ev.isMyHouseholdTarget
-                    ? canManageThis
-                      ? isSurvey && ev.responseUnit !== "household"
-                        ? "代理入力（メンバーを選択）"
-                        : "代理入力（世帯を選択）"
-                      : isSurvey && ev.responseUnit === "player"
+            (() => {
+              const isLockedForViewer = ev.status !== "open" && !canManageThis;
+              const canViewLockedOwnAnswer =
+                isLockedForViewer &&
+                ev.isMyHouseholdTarget &&
+                (isAllMyDone || myRespondedCount > 0);
+              const isRespondDisabled =
+                !effectiveCanRespond ||
+                ev.households.length === 0 ||
+                (ev.status === "open"
+                  ? !ev.isMyHouseholdTarget && !canManageThis
+                  : !canManageThis && !canViewLockedOwnAnswer);
+
+              const respondButtonLabel =
+                ev.status !== "open"
+                  ? canManageThis
+                    ? "代理入力・回答修正（幹事）"
+                    : !ev.isMyHouseholdTarget
+                    ? isSurvey && ev.responseUnit === "player"
                       ? "在籍選手のみ対象"
                       : "選手・保護者ご家庭のみ対象"
-                    : isAllMyDone
-                    ? "回答を確認・変更する"
-                    : myEditableCount > 1 && myRespondedCount > 0
-                    ? `続きを回答する（残${myEditableCount - myRespondedCount}名）`
-                    : isSurvey
-                    ? "アンケートに回答する"
-                    : isPoll
-                    ? "候補日・アンケートを回答"
-                    : "出欠・同伴・アンケートを回答"}
-                </span>
-              </button>
+                    : canViewLockedOwnAnswer
+                    ? ev.status === "archived"
+                      ? "自分の回答を確認する（終了）"
+                      : "自分の回答を確認する（締切済）"
+                    : ev.status === "archived"
+                    ? "受付終了"
+                    : "回答受付は締切りました"
+                  : !ev.isMyHouseholdTarget
+                  ? canManageThis
+                    ? isSurvey && ev.responseUnit !== "household"
+                      ? "代理入力（メンバーを選択）"
+                      : "代理入力（世帯を選択）"
+                    : isSurvey && ev.responseUnit === "player"
+                    ? "在籍選手のみ対象"
+                    : "選手・保護者ご家庭のみ対象"
+                  : isAllMyDone
+                  ? "回答を確認・変更する"
+                  : myEditableCount > 1 && myRespondedCount > 0
+                  ? `続きを回答する（残${myEditableCount - myRespondedCount}名）`
+                  : isSurvey
+                  ? "アンケートに回答する"
+                  : isPoll
+                  ? "候補日・アンケートを回答"
+                  : "出欠・同伴・アンケートを回答";
 
-              {canViewResults && (
-                <button
-                  type="button"
-                  onClick={() => setSummaryModalEventId(ev.id)}
-                  className="h-11 px-4 rounded-xl border border-border bg-card hover:bg-muted active:scale-[0.99] text-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer"
-                >
-                  <ClipboardList className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-                  <span>
-                    {isSurvey && !ev.useFeeCalculation
-                      ? "回答一覧・集計・LINE共有"
-                      : "回答一覧・集金・LINE共有"}
-                  </span>
-                </button>
-              )}
-            </div>
+              return (
+                <div className="space-y-2 pt-1">
+                  <div
+                    className={cn(
+                      "grid gap-2",
+                      canViewResults ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"
+                    )}
+                  >
+                    <button
+                      type="button"
+                      disabled={isRespondDisabled}
+                      onClick={() => {
+                        setRespondingEventId(ev.id);
+                        setRespondingHouseholdKey(
+                          myResp?.householdKey ||
+                            ev.myEditableHouseholdKeys?.[0] ||
+                            ev.households[0]?.householdKey ||
+                            myHouseholdKey
+                        );
+                      }}
+                      className={cn(
+                        "h-11 px-4 rounded-xl active:scale-[0.99] disabled:opacity-50 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer",
+                        ev.status !== "open" && !canManageThis
+                          ? "border border-border bg-muted/60 hover:bg-muted text-foreground shadow-2xs"
+                          : "bg-primary hover:bg-primary/90 text-primary-foreground shadow-xs"
+                      )}
+                    >
+                      {ev.status !== "open" && !canManageThis ? (
+                        <Lock className="w-4 h-4 text-muted-foreground shrink-0" />
+                      ) : canManageThis && ev.status !== "open" ? (
+                        <Edit3 className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>{respondButtonLabel}</span>
+                    </button>
+
+                    {canViewResults && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSummaryModalInitialTab("households");
+                          setSummaryModalInitialShareTemplate(undefined);
+                          setSummaryModalEventId(ev.id);
+                        }}
+                        className="h-11 px-4 rounded-xl border border-border bg-card hover:bg-muted active:scale-[0.99] text-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer"
+                      >
+                        <ClipboardList className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                        <span>
+                          {isSurvey && !ev.useFeeCalculation
+                            ? "回答一覧・集計・LINE共有"
+                            : "回答一覧・集金・LINE共有"}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* 受付中の管理者向けワンタップ切替行（締切・集金期間へ / 終了へ） */}
+                  {ev.status === "open" &&
+                    canManageThis &&
+                    (isConfirmingArchiveThis ? (
+                      <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 space-y-2">
+                        <p className="text-[11px] font-black text-rose-800 dark:text-rose-200 tabular-nums">
+                          ⚠️ 未受領が ¥{uncollectedAmount.toLocaleString()} 残っています。終了にしますか？
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isQuickUpdating}
+                            onClick={() =>
+                              void handleQuickStatusChange(ev, "archived")
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-[11px] font-black cursor-pointer"
+                          >
+                            終了を確定
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isQuickUpdating}
+                            onClick={() => setConfirmArchiveEventId(null)}
+                            className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-[11px] font-black cursor-pointer"
+                          >
+                            戻る
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={isQuickUpdating}
+                          onClick={() =>
+                            void handleQuickStatusChange(ev, "closed")
+                          }
+                          className="px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-60 text-amber-900 dark:text-amber-200 text-[10.5px] font-black inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>{isFeeEvent ? "💰" : "🔒"}</span>
+                          <span>
+                            {isFeeEvent
+                              ? "回答締切・集金期間へ"
+                              : "回答を締切る"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isQuickUpdating}
+                          onClick={() => requestArchiveEvent(ev)}
+                          className="px-2.5 py-1.5 rounded-lg border border-border bg-muted/50 hover:bg-muted disabled:opacity-60 text-muted-foreground text-[10.5px] font-black inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>📦</span>
+                          <span>終了にする</span>
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              );
+            })()
           )}
 
-          {(() => {
-            if (!ev.useFeeCalculation || ev.mode === "date_poll" || isUnpublished) {
-              return null;
-            }
-            const editableSet = new Set(
-              ev.myEditableHouseholdKeys && ev.myEditableHouseholdKeys.length > 0
-                ? ev.myEditableHouseholdKeys
-                : myResp
-                ? [myResp.householdKey]
-                : []
-            );
-            const myPayableTargets = ev.households.filter(
-              (hh) =>
-                editableSet.has(hh.householdKey) &&
-                hh.hasResponded &&
-                hh.totalFeeAmount > 0 &&
-                (isSurvey || hh.overallState === "attending")
-            );
-            if (myPayableTargets.length === 0) return null;
-            return (
-              <SpecialEventPayPayPanel
-                event={ev}
-                targets={myPayableTargets}
-                submittingKey={reportingPaymentKey}
-                onReportPayment={handleReportPayment}
-              />
-            );
-          })()}
+          {myPayableTargets.length > 0 && (
+            <SpecialEventPayPayPanel
+              event={ev}
+              targets={myPayableTargets}
+              submittingKey={reportingPaymentKey}
+              onReportPayment={handleReportPayment}
+            />
+          )}
         </div>
       </article>
     );
@@ -2848,19 +3276,17 @@ function LiffSpecialEventsContent() {
           </Link>
         </div>
 
-        {/* フィルタタブ */}
+        {/* フィルタタブ（受付中 / 締切・集金 / 終了 / 下書き・予約 / すべて） */}
         {events.length > 0 && (
-          <div
-            className={cn(
-              "grid gap-1 p-1 rounded-2xl bg-muted border border-border",
-              unpublishedEventsCount > 0 ? "grid-cols-4" : "grid-cols-3"
-            )}
-          >
+          <div className="flex items-center gap-1 p-1 rounded-2xl bg-muted border border-border overflow-x-auto">
             <button
               type="button"
-              onClick={() => setTabFilter("open")}
+              onClick={() => {
+                setTabFilter("open");
+                setConfirmArchiveEventId(null);
+              }}
               className={cn(
-                "py-2 px-1 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer truncate",
+                "flex-1 min-w-fit whitespace-nowrap py-2 px-2 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer tabular-nums",
                 tabFilter === "open"
                   ? "bg-card text-foreground font-black border border-border shadow-xs"
                   : "text-muted-foreground font-bold"
@@ -2868,12 +3294,50 @@ function LiffSpecialEventsContent() {
             >
               受付中 ({openEventsCount})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTabFilter("closed");
+                setConfirmArchiveEventId(null);
+              }}
+              className={cn(
+                "flex-1 min-w-fit whitespace-nowrap py-2 px-2 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer inline-flex items-center justify-center gap-1 tabular-nums",
+                tabFilter === "closed"
+                  ? "bg-card text-amber-800 dark:text-amber-300 font-black border border-amber-500/45 shadow-xs"
+                  : myUnpaidClosedCount > 0
+                  ? "text-amber-800 dark:text-amber-300 font-black"
+                  : "text-muted-foreground font-bold"
+              )}
+            >
+              <span>締切・集金 ({closedEventsCount})</span>
+              {myUnpaidClosedCount > 0 && (
+                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTabFilter("archived");
+                setConfirmArchiveEventId(null);
+              }}
+              className={cn(
+                "flex-1 min-w-fit whitespace-nowrap py-2 px-2 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer tabular-nums",
+                tabFilter === "archived"
+                  ? "bg-card text-foreground font-black border border-border shadow-xs"
+                  : "text-muted-foreground font-bold"
+              )}
+            >
+              終了 ({archivedEventsCount})
+            </button>
             {unpublishedEventsCount > 0 && (
               <button
                 type="button"
-                onClick={() => setTabFilter("unpublished")}
+                onClick={() => {
+                  setTabFilter("unpublished");
+                  setConfirmArchiveEventId(null);
+                }}
                 className={cn(
-                  "py-2 px-1 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer truncate",
+                  "flex-1 min-w-fit whitespace-nowrap py-2 px-2 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer tabular-nums",
                   tabFilter === "unpublished"
                     ? "bg-card text-sky-700 dark:text-sky-300 font-black border border-sky-500/40 shadow-xs"
                     : "text-muted-foreground font-bold"
@@ -2884,27 +3348,18 @@ function LiffSpecialEventsContent() {
             )}
             <button
               type="button"
-              onClick={() => setTabFilter("all")}
+              onClick={() => {
+                setTabFilter("all");
+                setConfirmArchiveEventId(null);
+              }}
               className={cn(
-                "py-2 px-1 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer truncate",
+                "flex-1 min-w-fit whitespace-nowrap py-2 px-2 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer tabular-nums",
                 tabFilter === "all"
                   ? "bg-card text-foreground font-black border border-border shadow-xs"
                   : "text-muted-foreground font-bold"
               )}
             >
               すべて ({events.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTabFilter("closed")}
-              className={cn(
-                "py-2 px-1 rounded-xl text-[11px] sm:text-xs transition-all cursor-pointer truncate",
-                tabFilter === "closed"
-                  ? "bg-card text-foreground font-black border border-border shadow-xs"
-                  : "text-muted-foreground font-bold"
-              )}
-            >
-              締切・終了 ({closedEventsCount})
             </button>
           </div>
         )}
@@ -2926,29 +3381,79 @@ function LiffSpecialEventsContent() {
         ) : displayBlocks.length === 0 ? (
           <EmptyState
             icon={PartyPopper}
-            title="登録されている行事・アンケートはありません"
-            description="忘年会・卒団式・開催日調整のほか、世帯単位や選手・個人ごとの単純アンケート（複数くくりまとめ対応）もかんたんに作成・集計できます。"
+            title={
+              events.length === 0
+                ? "登録されている行事・アンケートはありません"
+                : tabFilter === "open"
+                ? "現在受付中の行事・アンケートはありません"
+                : tabFilter === "closed"
+                ? "締切・集金期間中の行事・アンケートはありません"
+                : tabFilter === "archived"
+                ? "終了した行事・アンケートはありません"
+                : tabFilter === "unpublished"
+                ? "下書き・公開予約中の行事・アンケートはありません"
+                : "該当する行事・アンケートはありません"
+            }
+            description={
+              events.length === 0
+                ? "忘年会・卒団式・開催日調整のほか、世帯単位や選手・個人ごとの単純アンケート（複数くくりまとめ対応）もかんたんに作成・集計できます。"
+                : tabFilter === "closed"
+                ? "受付中のイベントを「回答を締切る（集金期間へ）」にするとこちらに表示され、メンバーの回答を変更ロックしたままPayPay集金を続けられます。"
+                : "下のボタンから他のタブを表示したり、新しい行事・アンケートを作成できます。"
+            }
             action={
-              effectiveCanEdit ? (
-                <div className="flex flex-wrap items-center justify-center gap-2">
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {events.length > 0 && tabFilter !== "closed" && closedEventsCount > 0 && (
                   <button
                     type="button"
-                    onClick={() => openCreateModal("survey", null)}
-                    className="px-4 py-2.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-black inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    onClick={() => setTabFilter("closed")}
+                    className="px-4 py-2.5 rounded-xl border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/20 text-amber-900 dark:text-amber-200 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <ClipboardList className="w-4 h-4" />
-                    <span>単純アンケートを作成</span>
+                    <span>💰</span>
+                    <span>締切・集金 ({closedEventsCount}件) を見る</span>
                   </button>
+                )}
+                {events.length > 0 && tabFilter !== "open" && openEventsCount > 0 && (
                   <button
                     type="button"
-                    onClick={() => openCreateModal("rsvp", null)}
-                    className="px-4 py-2.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-xs font-black inline-flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                    onClick={() => setTabFilter("open")}
+                    className="px-4 py-2.5 rounded-xl border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Plus className="w-4 h-4" />
-                    <span>行事を作成</span>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>受付中 ({openEventsCount}件) を見る</span>
                   </button>
-                </div>
-              ) : undefined
+                )}
+                {events.length > 0 && tabFilter !== "archived" && archivedEventsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTabFilter("archived")}
+                    className="px-4 py-2.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>📦</span>
+                    <span>終了 ({archivedEventsCount}件) を見る</span>
+                  </button>
+                )}
+                {effectiveCanEdit && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openCreateModal("survey", null)}
+                      className="px-4 py-2.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-black inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    >
+                      <ClipboardList className="w-4 h-4" />
+                      <span>単純アンケートを作成</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openCreateModal("rsvp", null)}
+                      className="px-4 py-2.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-xs font-black inline-flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>行事を作成</span>
+                    </button>
+                  </>
+                )}
+              </div>
             }
           />
         ) : (
@@ -3104,6 +3609,17 @@ function LiffSpecialEventsContent() {
                               <span className="px-1 rounded text-[9px] font-black bg-sky-500/15 text-sky-700 dark:text-sky-300">
                                 予約
                               </span>
+                            ) : childEv.status === "closed" ? (
+                              <span className="px-1 rounded text-[9px] font-black bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                {childEv.useFeeCalculation &&
+                                childEv.mode !== "date_poll"
+                                  ? "集金中"
+                                  : "締切"}
+                              </span>
+                            ) : childEv.status === "archived" ? (
+                              <span className="px-1 rounded text-[9px] font-black bg-slate-500/15 text-muted-foreground">
+                                終了
+                              </span>
                             ) : (
                               childEv.status === "open" &&
                               childEv.isMyHouseholdTarget && (
@@ -3211,7 +3727,13 @@ function LiffSpecialEventsContent() {
           canEditResponses={
             summaryModalEvent.canManageThisEvent ?? effectiveCanEdit
           }
-          onClose={() => setSummaryModalEventId(null)}
+          initialTab={summaryModalInitialTab}
+          initialShareTemplate={summaryModalInitialShareTemplate}
+          onClose={() => {
+            setSummaryModalEventId(null);
+            setSummaryModalInitialTab("households");
+            setSummaryModalInitialShareTemplate(undefined);
+          }}
           onProxyEditHousehold={(hhKey) => {
             const targetEvId = summaryModalEvent.id;
             setSummaryModalEventId(null);

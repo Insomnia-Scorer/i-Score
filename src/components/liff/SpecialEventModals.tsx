@@ -68,12 +68,14 @@ import {
   SPECIAL_EVENT_TEMPLATES,
   SURVEY_QUESTION_PRESETS,
   buildSpecialEventAnnouncementLineText,
+  buildSpecialEventCollectionLineText,
   buildSpecialEventCsvContent,
   buildSpecialEventSummaryLineText,
   buildSpecialEventTimeRangeLabel,
   compareHouseholdsByAiueo,
   computeSurveyOptionFeeBreakdown,
   formatDateKeyToJaLabel,
+  formatSpecialEventPaymentPeriodLabel,
   formatSpecialEventTargetAudienceSummary,
   formatSurveyQuestionAnswerDisplay,
   getSpecialEventCategoryMeta,
@@ -256,15 +258,17 @@ const STATUS_SELECT_OPTIONS: LiffSelectOption[] = [
   },
   {
     value: "closed",
-    label: "🔒 受付締切済",
-    sublabel: "一般回答をロック（幹事・指導者による代理修正や集金チェックは可能）",
-    badge: "締切済",
+    label: "💰 回答締切・集金期間中",
+    sublabel:
+      "一般メンバーの回答変更をロックし、集金（PayPay送金・支払申告）や準備を進めます",
+    badge: "締切・集金",
     badgeTone: "amber",
   },
   {
     value: "archived",
-    label: "📦 終了・アーカイブ",
-    sublabel: "終了分タブへ移動し、ホームやカレンダーから非表示にします",
+    label: "📦 終了（完了・履歴へ移動）",
+    sublabel:
+      "「終了」タブへ移動し、支払申告を締め切ってホーム・カレンダーから非表示にします",
     badge: "終了",
     badgeTone: "slate",
   },
@@ -1164,6 +1168,17 @@ export function CreateOrEditSpecialEventModal({
         normalizedPaymentConfig = sanitizeSpecialEventPaymentConfig(
           paymentConfig
         );
+      }
+      if (
+        normalizedPaymentConfig.paymentStartDate &&
+        normalizedPaymentConfig.paymentDueDate &&
+        normalizedPaymentConfig.paymentStartDate >
+          normalizedPaymentConfig.paymentDueDate
+      ) {
+        toast.error(
+          "集金開始日はお支払い期限と同じか前の日付を指定してください"
+        );
+        return;
       }
     }
 
@@ -2797,22 +2812,117 @@ export function CreateOrEditSpecialEventModal({
                   </div>
                 </div>
 
-                {/* 支払期限 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-border bg-muted/20">
-                  <label className="text-[11px] font-black text-foreground">
-                    お支払い期限（任意）
-                  </label>
-                  <input
-                    type="date"
-                    value={paymentConfig.paymentDueDate || ""}
-                    onChange={(e) =>
-                      setPaymentConfig((prev) => ({
-                        ...prev,
-                        paymentDueDate: e.target.value || null,
-                      }))
-                    }
-                    className="h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
-                  />
+                {/* 集金（支払申告）の開始タイミング */}
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-black text-foreground block">
+                    集金（支払申告）の開始タイミング
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-muted border border-border">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPaymentConfig((prev) => ({
+                          ...prev,
+                          paymentCollectionTiming: "immediate",
+                        }))
+                      }
+                      className={cn(
+                        "py-2 px-2 rounded-lg text-[10.5px] transition-all cursor-pointer flex flex-col items-center gap-0.5 text-center",
+                        paymentConfig.paymentCollectionTiming === "immediate"
+                          ? "bg-card text-foreground font-black border-2 border-emerald-500 shadow-2xs"
+                          : "text-muted-foreground font-bold border border-transparent"
+                      )}
+                    >
+                      <span>⚡ 回答後すぐ支払OK</span>
+                      <span className="text-[9px] opacity-80 leading-tight">
+                        受付中も締切後も申告可
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPaymentConfig((prev) => ({
+                          ...prev,
+                          paymentCollectionTiming: "after_deadline",
+                        }))
+                      }
+                      className={cn(
+                        "py-2 px-2 rounded-lg text-[10.5px] transition-all cursor-pointer flex flex-col items-center gap-0.5 text-center",
+                        paymentConfig.paymentCollectionTiming ===
+                          "after_deadline"
+                          ? "bg-card text-foreground font-black border-2 border-amber-500 shadow-2xs"
+                          : "text-muted-foreground font-bold border border-transparent"
+                      )}
+                    >
+                      <span>🔒 回答締切後に集金開始</span>
+                      <span className="text-[9px] opacity-80 leading-tight">
+                        締切切替後に支払・申告開放
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 集金期間（開始日・支払期限） */}
+                <div className="p-2.5 rounded-xl border border-border bg-muted/20 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-black text-foreground">
+                        集金期間（任意）
+                      </span>
+                      {(() => {
+                        const periodPreview =
+                          formatSpecialEventPaymentPeriodLabel(paymentConfig);
+                        if (!periodPreview) return null;
+                        return (
+                          <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 text-[9.5px] font-black tabular-nums">
+                            {periodPreview}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    {deadlineDate && (
+                      <span className="text-[10px] font-bold text-muted-foreground tabular-nums">
+                        （参考：最終回答期限{" "}
+                        {formatDateKeyToJaLabel(deadlineDate) || deadlineDate}）
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold text-muted-foreground block">
+                        集金開始日（任意）
+                      </label>
+                      <input
+                        type="date"
+                        max={paymentConfig.paymentDueDate || undefined}
+                        value={paymentConfig.paymentStartDate || ""}
+                        onChange={(e) =>
+                          setPaymentConfig((prev) => ({
+                            ...prev,
+                            paymentStartDate: e.target.value || null,
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-bold text-muted-foreground block">
+                        お支払い期限（任意）
+                      </label>
+                      <input
+                        type="date"
+                        min={paymentConfig.paymentStartDate || undefined}
+                        value={paymentConfig.paymentDueDate || ""}
+                        onChange={(e) =>
+                          setPaymentConfig((prev) => ({
+                            ...prev,
+                            paymentDueDate: e.target.value || null,
+                          }))
+                        }
+                        className="w-full h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-bold text-foreground"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* PayPay詳細設定 */}
@@ -3926,6 +4036,7 @@ export function RespondSpecialEventModal({
   if (!mounted || !isOpen || !event) return null;
 
   const isSurveyMode = event.mode === "survey";
+  const isReadOnly = event.status !== "open" && !canProxyEdit;
   const unitMeta = getSpecialEventResponseUnitMeta(event.responseUnit);
   const currentHousehold = event.households.find(
     (h) => h.householdKey === selectedHouseholdKey
@@ -3955,7 +4066,7 @@ export function RespondSpecialEventModal({
   };
 
   const handleSaveResponse = async () => {
-    if (!selectedHouseholdKey) return;
+    if (isReadOnly || !selectedHouseholdKey) return;
 
     if (event.mode === "rsvp") {
       const hasAnyDecision =
@@ -4101,6 +4212,32 @@ export function RespondSpecialEventModal({
 
         {/* Scrollable Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4 bg-card">
+          {event.status !== "open" && (
+            <div
+              className={cn(
+                "rounded-xl border px-3 py-2.5 flex items-start gap-2 text-[11px] font-bold leading-relaxed",
+                isReadOnly
+                  ? event.status === "archived"
+                    ? "bg-muted text-muted-foreground border-border"
+                    : "bg-amber-500/10 border-amber-500/35 text-amber-900 dark:text-amber-200"
+                  : "bg-sky-500/10 border-sky-500/35 text-sky-900 dark:text-sky-200"
+              )}
+            >
+              {isReadOnly ? (
+                <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              ) : (
+                <Shield className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+              )}
+              <span>
+                {isReadOnly
+                  ? event.status === "archived"
+                    ? "📦 このイベントは終了しています（回答内容の確認のみ可能）"
+                    : "🔒 回答受付は締め切りました（回答内容の確認のみ可能。変更は幹事へご連絡ください）"
+                  : "🛡️ 締切・終了済みのイベントを幹事権限で修正できます"}
+              </span>
+            </div>
+          )}
+
           {/* 00. 結果非公開（プライバシー保護）の安心案内 */}
           {event.resultsVisibility !== "all" && (
             <div
@@ -4234,6 +4371,7 @@ export function RespondSpecialEventModal({
             </div>
           )}
 
+          <fieldset disabled={isReadOnly} className="space-y-4 disabled:opacity-90">
           {/* 2A. 候補日アンケートモード */}
           {event.mode === "date_poll" && (
             <div className="rounded-2xl border border-border overflow-hidden bg-card">
@@ -4496,6 +4634,7 @@ export function RespondSpecialEventModal({
                             options={companionTierOptions}
                             title={`${member.name} の参加区分`}
                             size="xs"
+                            disabled={isReadOnly}
                           />
                           <input
                             type="text"
@@ -4613,6 +4752,7 @@ export function RespondSpecialEventModal({
                           title="同伴家族の区分を選択"
                           accent="teal"
                           size="sm"
+                          disabled={isReadOnly}
                         />
                       </div>
                       <div className="space-y-1">
@@ -4906,6 +5046,7 @@ export function RespondSpecialEventModal({
               className="w-full min-h-[84px] p-2.5 rounded-xl border border-border bg-card text-xs font-bold text-foreground leading-relaxed resize-y focus:outline-none focus:border-primary"
             />
           </div>
+          </fieldset>
         </div>
 
         {/* Sticky Live Summary & Save Footer */}
@@ -4968,23 +5109,28 @@ export function RespondSpecialEventModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 h-11 rounded-xl border border-border bg-card hover:bg-muted text-xs font-black text-foreground cursor-pointer"
+              className={cn(
+                "px-4 h-11 rounded-xl border border-border bg-card hover:bg-muted text-xs font-black text-foreground cursor-pointer",
+                isReadOnly ? "w-full" : ""
+              )}
             >
               閉じる
             </button>
-            <button
-              type="button"
-              disabled={isSubmitting}
-              onClick={() => void handleSaveResponse()}
-              className="flex-1 h-11 rounded-xl bg-primary hover:bg-primary/90 disabled:opacity-60 text-primary-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
-            >
-              {isSubmitting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <CheckCircle2 className="w-4 h-4" />
-              )}
-              <span>回答を保存する</span>
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => void handleSaveResponse()}
+                className="flex-1 h-11 rounded-xl bg-primary hover:bg-primary/90 disabled:opacity-60 text-primary-foreground text-xs font-black flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
+              >
+                {isSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4" />
+                )}
+                <span>回答を保存する</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -5001,6 +5147,8 @@ interface SpecialEventResponsesSummaryModalProps {
   event: SpecialEventDetailItem | null;
   teamName: string;
   canEditResponses: boolean;
+  initialTab?: "households" | "breakdown" | "share";
+  initialShareTemplate?: "announce" | "collection" | "summary";
   onClose: () => void;
   onProxyEditHousehold: (householdKey: string) => void;
   onToggleFeePaid?: (householdKey: string, nextPaid: boolean) => Promise<void>;
@@ -5022,6 +5170,8 @@ export function SpecialEventResponsesSummaryModal({
   event,
   teamName,
   canEditResponses,
+  initialTab,
+  initialShareTemplate,
   onClose,
   onProxyEditHousehold,
   onToggleFeePaid,
@@ -5041,9 +5191,10 @@ export function SpecialEventResponsesSummaryModal({
     "all" | "unpaid" | "reported" | "confirmed" | "paypay"
   >("all");
   const [shareTemplateKind, setShareTemplateKind] = useState<
-    "announce" | "summary"
+    "announce" | "collection" | "summary"
   >("announce");
   const [includeUnansweredInText, setIncludeUnansweredInText] = useState(false);
+  const [includeUnpaidInText, setIncludeUnpaidInText] = useState(false);
   const [includeDetailsInSummary, setIncludeDetailsInSummary] = useState(true);
   const [shareTextDraft, setShareTextDraft] = useState("");
   const [isEditedManually, setIsEditedManually] = useState(false);
@@ -5072,6 +5223,14 @@ export function SpecialEventResponsesSummaryModal({
         includeUnansweredList: includeUnansweredInText,
       });
     }
+    if (shareTemplateKind === "collection") {
+      return buildSpecialEventCollectionLineText({
+        event,
+        teamName,
+        pageUrl,
+        includeUnpaidList: includeUnpaidInText,
+      });
+    }
     return buildSpecialEventSummaryLineText({
       event,
       teamName,
@@ -5082,6 +5241,7 @@ export function SpecialEventResponsesSummaryModal({
     event,
     includeDetailsInSummary,
     includeUnansweredInText,
+    includeUnpaidInText,
     shareTemplateKind,
     teamName,
   ]);
@@ -5094,14 +5254,35 @@ export function SpecialEventResponsesSummaryModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    setActiveTab("households");
+    setActiveTab(initialTab || "households");
+    const canCollectionShare = Boolean(
+      event?.useFeeCalculation && event?.mode !== "date_poll"
+    );
+    setShareTemplateKind(
+      initialShareTemplate &&
+        (initialShareTemplate !== "collection" || canCollectionShare)
+        ? initialShareTemplate
+        : event?.status === "closed" && canCollectionShare
+        ? "collection"
+        : "announce"
+    );
+    setIncludeUnpaidInText(false);
     setHhFilter("all");
     setPaymentFilter("all");
     setIsEditedManually(false);
     setMethodPickerKey(null);
     const cfg = sanitizeSpecialEventPaymentConfig(event?.paymentConfig);
     setDirectConfirmMethod(cfg.allowedMethods[0] || "cash");
-  }, [isOpen, event?.id, event?.paymentConfig]);
+  }, [
+    isOpen,
+    event?.id,
+    event?.paymentConfig,
+    event?.status,
+    event?.useFeeCalculation,
+    event?.mode,
+    initialTab,
+    initialShareTemplate,
+  ]);
 
   if (!mounted || !isOpen || !event) return null;
 
@@ -5263,22 +5444,45 @@ export function SpecialEventResponsesSummaryModal({
         <div
           className={cn(
             "px-4 py-3 bg-[#0f172a] text-slate-50 border-b-[3px] flex items-center justify-between gap-2 shrink-0",
-            isSurveyMode ? "border-primary" : "border-teal-500"
+            event.status === "archived"
+              ? "border-slate-500"
+              : event.status === "closed"
+              ? "border-amber-500"
+              : isSurveyMode
+              ? "border-primary"
+              : "border-teal-500"
           )}
         >
           <div className="min-w-0">
-            <span className="text-[10px] font-black text-teal-300 block truncate">
-              {isSurveyMode
-                ? `📊 アンケート集計（${unitMeta.icon} ${unitMeta.shortLabel}）`
-                : `📊 幹事・集計ダッシュボード（${
-                    formatSpecialEventTargetAudienceSummary({
-                      mode: event.mode,
-                      responseUnit: event.responseUnit,
-                      includeStaff: event.includeStaff,
-                      includePlayers: event.includePlayers,
-                    }).dashboardLabel
-                  }）`}
-            </span>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[10px] font-black text-teal-300 truncate">
+                {isSurveyMode
+                  ? `📊 アンケート集計（${unitMeta.icon} ${unitMeta.shortLabel}）`
+                  : `📊 幹事・集計ダッシュボード（${
+                      formatSpecialEventTargetAudienceSummary({
+                        mode: event.mode,
+                        responseUnit: event.responseUnit,
+                        includeStaff: event.includeStaff,
+                        includePlayers: event.includePlayers,
+                      }).dashboardLabel
+                    }）`}
+              </span>
+              {event.status === "open" ? (
+                <span className="px-1.5 py-0.2 rounded bg-emerald-600 text-white text-[9.5px] font-black shrink-0">
+                  受付中
+                </span>
+              ) : event.status === "closed" ? (
+                <span className="px-1.5 py-0.2 rounded bg-amber-500 text-slate-950 text-[9.5px] font-black shrink-0">
+                  {event.useFeeCalculation && event.mode !== "date_poll"
+                    ? "💰 締切・集金中"
+                    : "🔒 回答締切"}
+                </span>
+              ) : event.status === "archived" ? (
+                <span className="px-1.5 py-0.2 rounded bg-slate-700 text-slate-200 text-[9.5px] font-black shrink-0">
+                  📦 終了
+                </span>
+              ) : null}
+            </div>
             <h2 className="text-sm font-black text-white truncate">
               {event.title}
             </h2>
@@ -6227,38 +6431,68 @@ export function SpecialEventResponsesSummaryModal({
                   </span>
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-muted border border-border">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShareTemplateKind("announce");
-                    setIsEditedManually(false);
-                  }}
-                  className={cn(
-                    "py-2 rounded-lg text-[11px] cursor-pointer",
-                    shareTemplateKind === "announce"
-                      ? "bg-card text-foreground font-black border border-border shadow-2xs"
-                      : "text-muted-foreground font-bold"
-                  )}
-                >
-                  📢 募集・リマインド文
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShareTemplateKind("summary");
-                    setIsEditedManually(false);
-                  }}
-                  className={cn(
-                    "py-2 rounded-lg text-[11px] cursor-pointer",
-                    shareTemplateKind === "summary"
-                      ? "bg-card text-foreground font-black border border-border shadow-2xs"
-                      : "text-muted-foreground font-bold"
-                  )}
-                >
-                  📊 幹事・集計サマリー文
-                </button>
-              </div>
+              {(() => {
+                const canCollectionShare =
+                  event.useFeeCalculation && event.mode !== "date_poll";
+                return (
+                  <div
+                    className={cn(
+                      "grid gap-1.5 p-1 rounded-xl bg-muted border border-border",
+                      canCollectionShare ? "grid-cols-3" : "grid-cols-2"
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareTemplateKind("announce");
+                        setIsEditedManually(false);
+                      }}
+                      className={cn(
+                        "py-2 px-1 rounded-lg text-[11px] cursor-pointer truncate",
+                        shareTemplateKind === "announce"
+                          ? "bg-card text-foreground font-black border border-border shadow-2xs"
+                          : "text-muted-foreground font-bold"
+                      )}
+                    >
+                      {canCollectionShare ? "📢 回答募集" : "📢 募集・リマインド文"}
+                    </button>
+                    {canCollectionShare && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShareTemplateKind("collection");
+                          setIsEditedManually(false);
+                        }}
+                        className={cn(
+                          "py-2 px-1 rounded-lg text-[11px] cursor-pointer truncate",
+                          shareTemplateKind === "collection"
+                            ? "bg-card text-amber-800 dark:text-amber-300 font-black border border-amber-500/40 shadow-2xs"
+                            : "text-muted-foreground font-bold"
+                        )}
+                      >
+                        💰 集金案内
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareTemplateKind("summary");
+                        setIsEditedManually(false);
+                      }}
+                      className={cn(
+                        "py-2 px-1 rounded-lg text-[11px] cursor-pointer truncate",
+                        shareTemplateKind === "summary"
+                          ? "bg-card text-foreground font-black border border-border shadow-2xs"
+                          : "text-muted-foreground font-bold"
+                      )}
+                    >
+                      {canCollectionShare
+                        ? "📊 集計まとめ"
+                        : "📊 幹事・集計サマリー文"}
+                    </button>
+                  </div>
+                );
+              })()}
 
               {shareTemplateKind === "announce" ? (
                 <label className="flex items-center justify-between p-2.5 rounded-xl border border-border bg-muted/30 text-xs font-bold cursor-pointer">
@@ -6275,6 +6509,23 @@ export function SpecialEventResponsesSummaryModal({
                       setIsEditedManually(false);
                     }}
                     className="w-4 h-4 accent-primary"
+                  />
+                </label>
+              ) : shareTemplateKind === "collection" ? (
+                <label className="flex items-center justify-between p-2.5 rounded-xl border border-amber-500/35 bg-amber-500/8 text-xs font-bold cursor-pointer">
+                  <span>
+                    {isSurveyMode && event.responseUnit !== "household"
+                      ? "未申告（未払い）のメンバー名・金額をリマインド記載する"
+                      : "未申告（未払い）の世帯名・金額をリマインド記載する"}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={includeUnpaidInText}
+                    onChange={(e) => {
+                      setIncludeUnpaidInText(e.target.checked);
+                      setIsEditedManually(false);
+                    }}
+                    className="w-4 h-4 accent-amber-500"
                   />
                 </label>
               ) : (

@@ -36,6 +36,7 @@ import {
   normalizeSurveyQuestions,
   redactSpecialEventForNonViewer,
   resolveHouseholdSortKana,
+  resolveSpecialEventPaymentCollectionState,
   resolveSpecialEventPublishState,
   resolveSpecialEventSortDateKey,
   sanitizeSpecialEventPaymentConfig,
@@ -137,9 +138,20 @@ function validateAndSanitizePaymentConfigInput(
       }
     }
   }
+  const paymentConfig = sanitizeSpecialEventPaymentConfig(rawPaymentConfig);
+  if (
+    paymentConfig.paymentStartDate &&
+    paymentConfig.paymentDueDate &&
+    paymentConfig.paymentStartDate > paymentConfig.paymentDueDate
+  ) {
+    return {
+      ok: false,
+      error: "集金開始日はお支払い期限と同じか前の日付を指定してください",
+    };
+  }
   return {
     ok: true,
-    paymentConfig: sanitizeSpecialEventPaymentConfig(rawPaymentConfig),
+    paymentConfig,
   };
 }
 
@@ -308,9 +320,9 @@ async function resolveEmbedMapUrlAsync(rawUrl: string | null | undefined): Promi
 
 function resolveSpecialEventDisplayRank(item: SpecialEventDetailItem): number {
   if (item.status === "open" && item.publishState === "published") return 0;
-  if (item.publishState === "scheduled") return 1;
-  if (item.status === "draft" || item.publishState === "draft") return 2;
-  if (item.status === "closed") return 3;
+  if (item.status === "closed") return 1;
+  if (item.publishState === "scheduled") return 2;
+  if (item.status === "draft" || item.publishState === "draft") return 3;
   return 4;
 }
 
@@ -325,6 +337,13 @@ function sortSpecialEventItems(
       const aPub = a.publishDate || "9999-12-31";
       const bPub = b.publishDate || "9999-12-31";
       if (aPub !== bPub) return aPub.localeCompare(bPub);
+    }
+    if (a.status === "closed" && b.status === "closed") {
+      const aKey =
+        a.paymentConfig?.paymentDueDate || resolveSpecialEventSortDateKey(a);
+      const bKey =
+        b.paymentConfig?.paymentDueDate || resolveSpecialEventSortDateKey(b);
+      if (aKey !== bKey) return aKey.localeCompare(bKey);
     }
     const aDate = resolveSpecialEventSortDateKey(a);
     const bDate = resolveSpecialEventSortDateKey(b);
@@ -2011,10 +2030,21 @@ liffSpecialEventsRouter.post("/:specialEventId/respond", async (c) => {
     }
 
     if (existingEvent.status !== "open" && !isEventManager) {
+      const normalizedStatus = normalizeSpecialEventStatus(existingEvent.status);
+      const existingModeForLock = normalizeSpecialEventMode(existingEvent.mode);
+      const isCollecting =
+        normalizedStatus === "closed" &&
+        Boolean(existingEvent.useFeeCalculation) &&
+        existingModeForLock !== "date_poll";
       return c.json(
         {
           success: false,
-          error: "このイベントは受付を締め切っています（変更は幹事へご連絡ください）",
+          error:
+            normalizedStatus === "archived"
+              ? "このイベントは終了しています（変更は幹事へご連絡ください）"
+              : isCollecting
+              ? "回答受付は締め切りました（現在は集金期間中です。回答内容の変更は幹事へご連絡ください）"
+              : "このイベントは回答受付を締め切っています（変更は幹事へご連絡ください）",
         },
         400
       );
@@ -2288,10 +2318,11 @@ liffSpecialEventsRouter.post("/:specialEventId/report-payment", async (c) => {
       );
     }
 
+    const normalizedStatus = normalizeSpecialEventStatus(existingEvent.status);
     const reportTodayKey = getTodayJstDateKey();
     const reportPublishEval = resolveSpecialEventPublishState(
       {
-        status: normalizeSpecialEventStatus(existingEvent.status),
+        status: normalizedStatus,
         publishDate: existingEvent.publishDate,
       },
       reportTodayKey
@@ -2312,11 +2343,11 @@ liffSpecialEventsRouter.post("/:specialEventId/report-payment", async (c) => {
       );
     }
 
-    if (existingEvent.status === "archived") {
+    if (normalizedStatus === "archived") {
       return c.json(
         {
           success: false,
-          error: "アーカイブ済みのイベントでは支払申告できません",
+          error: "終了済みのイベントでは支払申告できません",
         },
         400
       );
@@ -2326,6 +2357,27 @@ liffSpecialEventsRouter.post("/:specialEventId/report-payment", async (c) => {
     if (!existingEvent.useFeeCalculation || existingMode === "date_poll") {
       return c.json(
         { success: false, error: "このイベントは集金対象外です" },
+        400
+      );
+    }
+
+    const existingPaymentCfg = sanitizeSpecialEventPaymentConfig(
+      existingEvent.paymentConfigJson
+    );
+    const collectionEval = resolveSpecialEventPaymentCollectionState({
+      status: normalizedStatus,
+      publishState: reportPublishEval.publishState,
+      mode: existingMode,
+      useFeeCalculation: Boolean(existingEvent.useFeeCalculation),
+      paymentConfig: existingPaymentCfg,
+    });
+    if (collectionEval.phase === "waiting_deadline" && action === "report") {
+      return c.json(
+        {
+          success: false,
+          error:
+            "このイベントは回答締切後の集金期間から支払申告できます（締切までもうしばらくお待ちください）",
+        },
         400
       );
     }

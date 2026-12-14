@@ -521,7 +521,8 @@ export function HubCalendarSection({
         sp.mode === "rsvp" &&
         sp.eventDate &&
         sp.eventDate < todayStr &&
-        sp.status !== "open"
+        sp.status !== "open" &&
+        !(sp.status === "closed" && sp.useFeeCalculation)
       ) {
         return false;
       }
@@ -530,8 +531,27 @@ export function HubCalendarSection({
 
     return [...active]
       .sort((a, b) => {
-        const statusDiff = (a.status === "open" ? 0 : 1) - (b.status === "open" ? 0 : 1);
-        if (statusDiff !== 0) return statusDiff;
+        const aUnans =
+          a.status === "open" && a.isMyHouseholdTarget !== false && !a.myResponded;
+        const bUnans =
+          b.status === "open" && b.isMyHouseholdTarget !== false && !b.myResponded;
+        const aUnpaidClosed =
+          a.status === "closed" &&
+          a.useFeeCalculation &&
+          a.mode !== "date_poll" &&
+          a.isMyHouseholdTarget !== false &&
+          (a.myFeeAmount ?? 0) > 0 &&
+          a.myPaymentStatus === "unpaid";
+        const bUnpaidClosed =
+          b.status === "closed" &&
+          b.useFeeCalculation &&
+          b.mode !== "date_poll" &&
+          b.isMyHouseholdTarget !== false &&
+          (b.myFeeAmount ?? 0) > 0 &&
+          b.myPaymentStatus === "unpaid";
+        const aRank = aUnans ? 0 : aUnpaidClosed ? 1 : a.status === "open" ? 2 : 3;
+        const bRank = bUnans ? 0 : bUnpaidClosed ? 1 : b.status === "open" ? 2 : 3;
+        if (aRank !== bRank) return aRank - bRank;
         const aDate = resolveSpecialEventSortDateKey(a);
         const bDate = resolveSpecialEventSortDateKey(b);
         return aDate.localeCompare(bDate);
@@ -546,6 +566,20 @@ export function HubCalendarSection({
           sp.status === "open" &&
           sp.isMyHouseholdTarget !== false &&
           !sp.myResponded
+      ).length,
+    [upcomingSpecialEvents]
+  );
+
+  const unpaidSpecialCount = useMemo(
+    () =>
+      upcomingSpecialEvents.filter(
+        (sp) =>
+          sp.status === "closed" &&
+          sp.useFeeCalculation &&
+          sp.mode !== "date_poll" &&
+          sp.isMyHouseholdTarget !== false &&
+          (sp.myFeeAmount ?? 0) > 0 &&
+          sp.myPaymentStatus === "unpaid"
       ).length,
     [upcomingSpecialEvents]
   );
@@ -1146,6 +1180,11 @@ export function HubCalendarSection({
                     未回答 {unansweredSpecialCount}
                   </span>
                 )}
+                {unpaidSpecialCount > 0 && (
+                  <span className="inline-flex items-center justify-center h-5 px-2 rounded-full bg-amber-500 text-slate-950 border border-amber-400 text-[10.5px] font-black leading-none shrink-0 tabular-nums">
+                    要支払 {unpaidSpecialCount}
+                  </span>
+                )}
               </div>
               <Link
                 href="/liff/events"
@@ -1187,18 +1226,38 @@ export function HubCalendarSection({
                     myEditableCount > 1 &&
                     myRespondedCount > 0 &&
                     myRespondedCount < myEditableCount;
-                  const isNeedsMyAction =
-                    sp.status === "open" &&
+                  const isClosedCollection =
+                    sp.status === "closed" &&
+                    sp.useFeeCalculation &&
+                    sp.mode !== "date_poll";
+                  const isUnpaidInCollection =
+                    isClosedCollection &&
                     sp.isMyHouseholdTarget !== false &&
-                    (!sp.myResponded || isPartialMyFamily);
+                    (sp.myFeeAmount ?? 0) > 0 &&
+                    sp.myPaymentStatus === "unpaid";
+                  const isNeedsMyAction =
+                    (sp.status === "open" &&
+                      sp.isMyHouseholdTarget !== false &&
+                      (!sp.myResponded || isPartialMyFamily)) ||
+                    isUnpaidInCollection;
                   const isPositiveStatus =
                     !isNeedsMyAction &&
-                    sp.status === "open" &&
-                    sp.isMyHouseholdTarget !== false &&
-                    (isSurvey || isPoll || sp.myOverallState === "attending");
+                    ((sp.status === "open" &&
+                      sp.isMyHouseholdTarget !== false &&
+                      (isSurvey || isPoll || sp.myOverallState === "attending")) ||
+                      (isClosedCollection && sp.myPaymentStatus === "confirmed"));
 
                   const statusLabel =
-                    sp.status !== "open"
+                    isClosedCollection
+                      ? (sp.myFeeAmount ?? 0) > 0 &&
+                        sp.isMyHouseholdTarget !== false
+                        ? sp.myPaymentStatus === "confirmed"
+                          ? "支払済"
+                          : sp.myPaymentStatus === "reported"
+                          ? "申告済"
+                          : "要支払"
+                        : "締切・集金中"
+                      : sp.status !== "open"
                       ? "締切済"
                       : sp.isMyHouseholdTarget === false
                       ? "対象外"
@@ -1380,7 +1439,7 @@ export function HubCalendarSection({
                                     </span>
                                   )}
                                 </div>
-                                {nextDeadline && (
+                                {sp.status === "open" && nextDeadline && (
                                   <span className="shrink-0 text-amber-700 dark:text-amber-300 text-[10.5px] font-black tabular-nums">
                                     〆{nextDeadline}
                                   </span>
@@ -1400,7 +1459,7 @@ export function HubCalendarSection({
                                     ? "🔒 集計非公開"
                                     : `候補日投票・回答 ${sp.respondedHouseholdCount}/${sp.activeTargetHouseholdCount}世帯`}
                                 </span>
-                                {nextDeadline && (
+                                {sp.status === "open" && nextDeadline && (
                                   <span className="shrink-0 text-amber-700 dark:text-amber-300 text-[10.5px] font-black tabular-nums">
                                     〆{nextDeadline}
                                   </span>
@@ -1426,12 +1485,21 @@ export function HubCalendarSection({
 
                           {!isSurvey &&
                             !isPoll &&
+                            sp.status === "open" &&
                             isNeedsMyAction &&
                             nextDeadline && (
                               <p className="text-[10.5px] font-black text-amber-700 dark:text-amber-300 tabular-nums truncate">
                                 ⏰ 回答期限：{nextDeadline} まで
                               </p>
                             )}
+                          {isUnpaidInCollection && (
+                            <p className="text-[10.5px] font-black text-amber-700 dark:text-amber-300 tabular-nums truncate">
+                              💰{" "}
+                              {sp.paymentPeriodLabel
+                                ? `集金期間：${sp.paymentPeriodLabel}（¥${(sp.myFeeAmount ?? 0).toLocaleString()}）`
+                                : `¥${(sp.myFeeAmount ?? 0).toLocaleString()} お支払い待ち`}
+                            </p>
+                          )}
                         </div>
 
                         <ChevronRight className="w-4 h-4 text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all shrink-0" />

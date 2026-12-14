@@ -583,7 +583,8 @@ export default function LiffHubPage() {
         sp.mode === "rsvp" &&
         sp.eventDate &&
         sp.eventDate < todayStr &&
-        sp.status !== "open"
+        sp.status !== "open" &&
+        !(sp.status === "closed" && sp.useFeeCalculation)
       ) {
         return false;
       }
@@ -596,8 +597,22 @@ export default function LiffHubPage() {
           a.status === "open" && a.isMyHouseholdTarget !== false && !a.myResponded;
         const bUnans =
           b.status === "open" && b.isMyHouseholdTarget !== false && !b.myResponded;
-        const aRank = a.status === "open" ? (aUnans ? 0 : 1) : 2;
-        const bRank = b.status === "open" ? (bUnans ? 0 : 1) : 2;
+        const aUnpaidClosed =
+          a.status === "closed" &&
+          a.useFeeCalculation &&
+          a.mode !== "date_poll" &&
+          a.isMyHouseholdTarget !== false &&
+          (a.myFeeAmount ?? 0) > 0 &&
+          a.myPaymentStatus === "unpaid";
+        const bUnpaidClosed =
+          b.status === "closed" &&
+          b.useFeeCalculation &&
+          b.mode !== "date_poll" &&
+          b.isMyHouseholdTarget !== false &&
+          (b.myFeeAmount ?? 0) > 0 &&
+          b.myPaymentStatus === "unpaid";
+        const aRank = aUnans ? 0 : aUnpaidClosed ? 1 : a.status === "open" ? 2 : 3;
+        const bRank = bUnans ? 0 : bUnpaidClosed ? 1 : b.status === "open" ? 2 : 3;
         if (aRank !== bRank) return aRank - bRank;
         const aDate = resolveSpecialEventSortDateKey(a);
         const bDate = resolveSpecialEventSortDateKey(b);
@@ -613,6 +628,20 @@ export default function LiffHubPage() {
           sp.status === "open" &&
           sp.isMyHouseholdTarget !== false &&
           !sp.myResponded
+      ).length,
+    [topSpecialEvents]
+  );
+
+  const unpaidSpecialCount = useMemo(
+    () =>
+      topSpecialEvents.filter(
+        (sp) =>
+          sp.status === "closed" &&
+          sp.useFeeCalculation &&
+          sp.mode !== "date_poll" &&
+          sp.isMyHouseholdTarget !== false &&
+          (sp.myFeeAmount ?? 0) > 0 &&
+          sp.myPaymentStatus === "unpaid"
       ).length,
     [topSpecialEvents]
   );
@@ -1011,6 +1040,11 @@ export default function LiffHubPage() {
                         未回答 {unansweredSpecialCount}
                       </span>
                     )}
+                    {unpaidSpecialCount > 0 && (
+                      <span className="inline-flex items-center justify-center h-5 px-2 rounded-full bg-amber-500 text-slate-950 border border-amber-400 text-[10.5px] font-black leading-none shrink-0 tabular-nums">
+                        要支払 {unpaidSpecialCount}
+                      </span>
+                    )}
                   </div>
 
                   <Link
@@ -1038,19 +1072,31 @@ export default function LiffHubPage() {
                       myEditableCount > 1 &&
                       myRespondedCount > 0 &&
                       myRespondedCount < myEditableCount;
-                    const isNeedsMyAction =
-                      sp.status === "open" &&
+                    const isClosedCollection =
+                      sp.status === "closed" &&
+                      sp.useFeeCalculation &&
+                      sp.mode !== "date_poll";
+                    const isUnpaidInCollection =
+                      isClosedCollection &&
                       sp.isMyHouseholdTarget !== false &&
-                      (!sp.myResponded || isPartialMyFamily);
+                      (sp.myFeeAmount ?? 0) > 0 &&
+                      sp.myPaymentStatus === "unpaid";
+                    const isNeedsMyAction =
+                      (sp.status === "open" &&
+                        sp.isMyHouseholdTarget !== false &&
+                        (!sp.myResponded || isPartialMyFamily)) ||
+                      isUnpaidInCollection;
                     const isPositiveStatus =
                       !isNeedsMyAction &&
-                      sp.status === "open" &&
-                      sp.isMyHouseholdTarget !== false &&
-                      (isSurvey || isPoll || sp.myOverallState === "attending");
+                      ((sp.status === "open" &&
+                        sp.isMyHouseholdTarget !== false &&
+                        (isSurvey || isPoll || sp.myOverallState === "attending")) ||
+                        (isClosedCollection && sp.myPaymentStatus === "confirmed"));
                     const cal = formatSpecialEventMiniCalendarLabels(sp);
-                    const nextDeadline = isNeedsMyAction
-                      ? formatSpecialEventNextDeadlineLabel(sp, todayKey)
-                      : null;
+                    const nextDeadline =
+                      sp.status === "open" && isNeedsMyAction
+                        ? formatSpecialEventNextDeadlineLabel(sp, todayKey)
+                        : null;
 
                     const calBoxClass = isSurvey
                       ? "bg-indigo-500/10 border-indigo-500/30 text-indigo-800 dark:text-indigo-200"
@@ -1064,7 +1110,16 @@ export default function LiffHubPage() {
                       : "bg-slate-800 dark:bg-slate-700 text-white";
 
                     const statusLabel =
-                      sp.status !== "open"
+                      isClosedCollection
+                        ? (sp.myFeeAmount ?? 0) > 0 &&
+                          sp.isMyHouseholdTarget !== false
+                          ? sp.myPaymentStatus === "confirmed"
+                            ? "支払済"
+                            : sp.myPaymentStatus === "reported"
+                            ? "申告済"
+                            : "要支払"
+                          : "締切・集金中"
+                        : sp.status !== "open"
                         ? "締切済"
                         : sp.isMyHouseholdTarget === false
                         ? "対象外"
@@ -1130,6 +1185,14 @@ export default function LiffHubPage() {
                           {nextDeadline && (
                             <p className="mt-0.5 text-[10.5px] font-black text-amber-700 dark:text-amber-300 tabular-nums truncate">
                               ⏰ 回答期限：{nextDeadline} まで
+                            </p>
+                          )}
+                          {isUnpaidInCollection && (
+                            <p className="mt-0.5 text-[10.5px] font-black text-amber-700 dark:text-amber-300 tabular-nums truncate">
+                              💰{" "}
+                              {sp.paymentPeriodLabel
+                                ? `集金期間：${sp.paymentPeriodLabel}（¥${(sp.myFeeAmount ?? 0).toLocaleString()}）`
+                                : `¥${(sp.myFeeAmount ?? 0).toLocaleString()} お支払い待ち`}
                             </p>
                           )}
                         </div>

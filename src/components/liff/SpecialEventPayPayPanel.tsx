@@ -24,9 +24,9 @@ import { useLiff } from "@/components/liff/LiffProvider";
 import { openExternalUrlInDefaultBrowser } from "@/lib/liff/external-link";
 import {
   buildPayPayTransferMemoSuggestion,
-  formatDateKeyToJaLabel,
   getSpecialEventPaymentMethodMeta,
   hasPayPayDestinationConfigured,
+  resolveSpecialEventPaymentCollectionState,
   sanitizeSpecialEventPaymentConfig,
   type HouseholdResponseView,
   type SpecialEventDetailItem,
@@ -73,6 +73,24 @@ export function SpecialEventPayPayPanel({
     [event.paymentConfig]
   );
 
+  const collectionEval = useMemo(
+    () =>
+      resolveSpecialEventPaymentCollectionState({
+        status: event.status,
+        publishState: event.publishState,
+        mode: event.mode,
+        useFeeCalculation: event.useFeeCalculation,
+        paymentConfig,
+      }),
+    [
+      event.mode,
+      event.publishState,
+      event.status,
+      event.useFeeCalculation,
+      paymentConfig,
+    ]
+  );
+
   const paypayEnabled = paymentConfig.allowedMethods.includes("paypay");
   const hasPayPayDest = hasPayPayDestinationConfigured(paymentConfig);
   const hasAnyUnpaid = payableTargets.some((t) => t.paymentStatus === "unpaid");
@@ -113,9 +131,16 @@ export function SpecialEventPayPayPanel({
     householdLabel: memoHouseholdLabel,
   });
 
-  const dueDateLabel = formatDateKeyToJaLabel(paymentConfig.paymentDueDate);
+  const periodBadgePrefix =
+    paymentConfig.paymentStartDate && paymentConfig.paymentDueDate
+      ? "集金期間"
+      : paymentConfig.paymentStartDate
+      ? "集金開始"
+      : "期限";
+  const canShowPayPaySendControls =
+    paypayEnabled && collectionEval.canMemberReportPayment;
   const showPayPaySection =
-    paypayEnabled && (hasAnyUnpaid || showPayPayDetailsWhenDone);
+    canShowPayPaySendControls && (hasAnyUnpaid || showPayPayDetailsWhenDone);
 
   const handleCopyText = async (fieldId: string, text: string) => {
     const clean = text.trim();
@@ -156,11 +181,16 @@ export function SpecialEventPayPayPanel({
     >
       {/* ヘッダーバー（A-3 ソリッド設計） */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/40 border-b border-border px-3 py-2.5">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <Wallet className="w-4 h-4 text-primary shrink-0" />
           <span className="text-xs font-bold text-foreground">
             お支払い・集金状況
           </span>
+          {collectionEval.isPostDeadlineCollection && (
+            <span className="inline-flex items-center rounded-md bg-amber-500 px-1.5 py-0.5 text-[10px] font-black text-slate-950 shrink-0">
+              集金期間中
+            </span>
+          )}
           {paypayEnabled && (
             <span className="inline-flex items-center rounded-md bg-[#FF0033] px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0">
               PayPay対応
@@ -169,10 +199,10 @@ export function SpecialEventPayPayPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {dueDateLabel && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+          {collectionEval.collectionPeriodLabel && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-muted-foreground tabular-nums">
               <Calendar className="w-3 h-3" />
-              期限: {dueDateLabel}
+              {periodBadgePrefix}: {collectionEval.collectionPeriodLabel}
             </span>
           )}
           <span className="text-sm font-extrabold text-foreground tabular-nums">
@@ -183,7 +213,7 @@ export function SpecialEventPayPayPanel({
 
       <div className="p-3 space-y-3">
         {/* PayPay 送金案内ブロック */}
-        {paypayEnabled && !hasAnyUnpaid && (
+        {canShowPayPaySendControls && !hasAnyUnpaid && (
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] text-muted-foreground">
               PayPay送金案内は申告・確認後に折りたたんでいます
@@ -544,9 +574,29 @@ export function SpecialEventPayPayPanel({
                   </span>
                 </div>
 
-                {event.status === "archived" ? (
-                  <div className="text-[11px] text-muted-foreground">
-                    アーカイブ済みのため支払申告はできません。
+                {collectionEval.phase === "ended" ? (
+                  <div className="text-[11px] font-bold text-muted-foreground">
+                    終了済みのため支払申告はできません。
+                  </div>
+                ) : collectionEval.isWaitingForDeadline ? (
+                  <div className="rounded-lg border border-sky-500/35 bg-sky-500/10 p-2.5 space-y-1">
+                    <div className="text-[11.5px] font-black text-sky-900 dark:text-sky-200 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>
+                        回答締切後の「集金期間」にお支払い受付を開始します
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-sky-900/90 dark:text-sky-200/90 pl-5 space-y-0.5">
+                      <div>
+                        お支払い予定額: ¥{target.totalFeeAmount.toLocaleString()}
+                        {collectionEval.collectionPeriodLabel
+                          ? `（${periodBadgePrefix}: ${collectionEval.collectionPeriodLabel}）`
+                          : ""}
+                      </div>
+                      <div className="text-muted-foreground">
+                        締切後にこちらへPayPay送金ボタンと「支払済を申告する」が表示されます。
+                      </div>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-2">

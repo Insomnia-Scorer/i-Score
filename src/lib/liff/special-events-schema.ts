@@ -632,6 +632,8 @@ export function normalizeSpecialEventPaymentStatus(
   return "unpaid";
 }
 
+export type SpecialEventPaymentCollectionTiming = "immediate" | "after_deadline";
+
 export interface SpecialEventPaymentConfig {
   allowedMethods: SpecialEventPaymentMethod[];
   surveyBaseFeeAmount: number;
@@ -641,6 +643,8 @@ export interface SpecialEventPaymentConfig {
   paypayLinkUrl: string;
   paypayQrImageUrl: string;
   paymentGuide: string;
+  paymentCollectionTiming: SpecialEventPaymentCollectionTiming;
+  paymentStartDate: string | null;
   paymentDueDate: string | null;
 }
 
@@ -653,6 +657,8 @@ export const DEFAULT_SPECIAL_EVENT_PAYMENT_CONFIG: SpecialEventPaymentConfig = {
   paypayLinkUrl: "",
   paypayQrImageUrl: "",
   paymentGuide: "",
+  paymentCollectionTiming: "immediate",
+  paymentStartDate: null,
   paymentDueDate: null,
 };
 
@@ -803,6 +809,15 @@ export function sanitizeSpecialEventPaymentConfig(
     typeof obj.paymentGuide === "string"
       ? obj.paymentGuide.trim().slice(0, 1000)
       : "";
+  const paymentCollectionTiming: SpecialEventPaymentCollectionTiming =
+    obj.paymentCollectionTiming === "after_deadline"
+      ? "after_deadline"
+      : "immediate";
+  const rawStartDate =
+    typeof obj.paymentStartDate === "string" ? obj.paymentStartDate.trim() : "";
+  const paymentStartDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStartDate)
+    ? rawStartDate
+    : null;
   const rawDueDate =
     typeof obj.paymentDueDate === "string" ? obj.paymentDueDate.trim() : "";
   const paymentDueDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDueDate)
@@ -818,7 +833,122 @@ export function sanitizeSpecialEventPaymentConfig(
     paypayLinkUrl,
     paypayQrImageUrl,
     paymentGuide,
+    paymentCollectionTiming,
+    paymentStartDate,
     paymentDueDate,
+  };
+}
+
+export function formatSpecialEventPaymentPeriodLabel(
+  cfg:
+    | Pick<SpecialEventPaymentConfig, "paymentStartDate" | "paymentDueDate">
+    | null
+    | undefined
+): string | null {
+  if (!cfg) return null;
+  const startLabel = formatDateKeyToJaLabel(cfg.paymentStartDate);
+  const dueLabel = formatDateKeyToJaLabel(cfg.paymentDueDate);
+  if (startLabel && dueLabel) {
+    if (cfg.paymentStartDate === cfg.paymentDueDate) {
+      return `${dueLabel} まで`;
+    }
+    return `${startLabel}〜${dueLabel}`;
+  }
+  if (startLabel) {
+    return `${startLabel}〜`;
+  }
+  if (dueLabel) {
+    return `${dueLabel} まで`;
+  }
+  return null;
+}
+
+export type SpecialEventPaymentCollectionPhase =
+  | "not_applicable"
+  | "unpublished"
+  | "waiting_deadline"
+  | "open_with_rsvp"
+  | "collecting"
+  | "ended";
+
+export interface SpecialEventPaymentCollectionEvaluation {
+  phase: SpecialEventPaymentCollectionPhase;
+  canMemberReportPayment: boolean;
+  isPostDeadlineCollection: boolean;
+  isWaitingForDeadline: boolean;
+  collectionPeriodLabel: string | null;
+}
+
+export function resolveSpecialEventPaymentCollectionState(fields: {
+  status: SpecialEventStatus;
+  publishState?: SpecialEventPublishState;
+  mode: SpecialEventMode;
+  useFeeCalculation: boolean;
+  paymentConfig?: SpecialEventPaymentConfig | null;
+}): SpecialEventPaymentCollectionEvaluation {
+  const cfg = sanitizeSpecialEventPaymentConfig(fields.paymentConfig);
+  const collectionPeriodLabel = formatSpecialEventPaymentPeriodLabel(cfg);
+
+  if (!fields.useFeeCalculation || fields.mode === "date_poll") {
+    return {
+      phase: "not_applicable",
+      canMemberReportPayment: false,
+      isPostDeadlineCollection: false,
+      isWaitingForDeadline: false,
+      collectionPeriodLabel: null,
+    };
+  }
+
+  if (
+    fields.status === "draft" ||
+    fields.publishState === "draft" ||
+    fields.publishState === "scheduled"
+  ) {
+    return {
+      phase: "unpublished",
+      canMemberReportPayment: false,
+      isPostDeadlineCollection: false,
+      isWaitingForDeadline: false,
+      collectionPeriodLabel,
+    };
+  }
+
+  if (fields.status === "archived") {
+    return {
+      phase: "ended",
+      canMemberReportPayment: false,
+      isPostDeadlineCollection: false,
+      isWaitingForDeadline: false,
+      collectionPeriodLabel,
+    };
+  }
+
+  if (fields.status === "closed") {
+    return {
+      phase: "collecting",
+      canMemberReportPayment: true,
+      isPostDeadlineCollection: true,
+      isWaitingForDeadline: false,
+      collectionPeriodLabel,
+    };
+  }
+
+  if (cfg.paymentCollectionTiming === "after_deadline") {
+    return {
+      phase: "waiting_deadline",
+      canMemberReportPayment: false,
+      isPostDeadlineCollection: false,
+      isWaitingForDeadline: true,
+      collectionPeriodLabel,
+    };
+  }
+
+  return {
+    phase: "open_with_rsvp",
+    canMemberReportPayment: true,
+    isPostDeadlineCollection: false,
+    isWaitingForDeadline: false,
+    collectionPeriodLabel,
   };
 }
 
@@ -1647,6 +1777,11 @@ export interface HubSpecialEventSummary {
   useFeeCalculation: boolean;
   paypayEnabled?: boolean;
   myPaymentStatus?: SpecialEventPaymentStatus;
+  paymentCollectionTiming?: SpecialEventPaymentCollectionTiming;
+  paymentStartDate?: string | null;
+  paymentDueDate?: string | null;
+  paymentPeriodLabel?: string | null;
+  isPaymentCollectionOpen?: boolean;
 }
 
 export type SpecialEventDisplayBlock =
@@ -4202,11 +4337,32 @@ export function buildSpecialEventAnnouncementLineText(params: {
       if (methodText) {
         lines.push(`💳 支払方法: ${methodText}`);
       }
-      if (pCfg.paymentDueDate) {
+      if (pCfg.paymentStartDate && pCfg.paymentDueDate) {
+        const startLabel =
+          formatDateKeyToJaLabel(pCfg.paymentStartDate) || pCfg.paymentStartDate;
+        const dueLabel =
+          formatDateKeyToJaLabel(pCfg.paymentDueDate) || pCfg.paymentDueDate;
+        if (pCfg.paymentStartDate === pCfg.paymentDueDate) {
+          lines.push(`🗓️ 支払期限: ${dueLabel} まで`);
+        } else {
+          lines.push(`🗓️ 集金期間（支払期限）: ${startLabel}〜${dueLabel}`);
+        }
+      } else if (pCfg.paymentDueDate) {
         lines.push(
           `🗓️ 支払期限: ${
             formatDateKeyToJaLabel(pCfg.paymentDueDate) || pCfg.paymentDueDate
           } まで`
+        );
+      } else if (pCfg.paymentStartDate) {
+        lines.push(
+          `🗓️ 集金開始日: ${
+            formatDateKeyToJaLabel(pCfg.paymentStartDate) || pCfg.paymentStartDate
+          }〜`
+        );
+      }
+      if (pCfg.paymentCollectionTiming === "after_deadline") {
+        lines.push(
+          "💡 お支払いは回答締切後の「集金期間」に受付開始となります"
         );
       }
       if (pCfg.paypayEnabled) {
@@ -4214,7 +4370,9 @@ export function buildSpecialEventAnnouncementLineText(params: {
           ? `（受取先: ${pCfg.paypayDisplayName}）`
           : "";
         lines.push(
-          `📱 PayPay送金に対応しています${ppTarget} — 回答後に画面から送金・支払申告できます`
+          pCfg.paymentCollectionTiming === "after_deadline"
+            ? `📱 PayPay送金に対応しています${ppTarget}（回答締切後の集金期間から送金・支払申告できます）`
+            : `📱 PayPay送金に対応しています${ppTarget} — 回答後に画面から送金・支払申告できます`
         );
       }
       if (pCfg.paymentGuide) {
@@ -4275,6 +4433,123 @@ export function buildSpecialEventAnnouncementLineText(params: {
         ? `📲 アンケートの回答はこちら:\n${pageUrl}`
         : `📲 出欠・アンケートの回答はこちら:\n${pageUrl}`
     );
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * 💰 グループLINE向け：締切後の集金期間・お支払い案内・未申告リマインドテキスト生成
+ */
+export function buildSpecialEventCollectionLineText(params: {
+  event: SpecialEventDetailItem;
+  teamName: string;
+  pageUrl?: string;
+  includeUnpaidList?: boolean;
+}): string {
+  const { event, teamName, pageUrl, includeUnpaidList } = params;
+  const cat = getSpecialEventCategoryMeta(event.category);
+  const unitMeta = getSpecialEventResponseUnitMeta(event.responseUnit);
+  const pCfg = sanitizeSpecialEventPaymentConfig(event.paymentConfig);
+  const groupPrefix = event.groupTitle ? `【${event.groupTitle}】` : "";
+  const lines: string[] = [];
+
+  lines.push(`${cat.icon} 💰 【集金のご案内】${groupPrefix}${event.title}（${teamName}）`);
+  lines.push("━━━━━━━━━━━━━━");
+  lines.push(
+    event.status === "closed"
+      ? "回答受付を締め切りました。ご参加・お申し込みの皆様はお支払いをお願いいたします！"
+      : "お支払いのご案内です！"
+  );
+
+  if (event.mode === "rsvp") {
+    const dLabel = event.eventDateLabel || event.eventDate || "日程調整中";
+    lines.push(`📅 開催日時: ${dLabel} ${event.timeRangeLabel}`.trimEnd());
+    if (event.location) {
+      lines.push(`📍 会場: ${event.location}`);
+    }
+  }
+
+  const periodLabel = formatSpecialEventPaymentPeriodLabel(pCfg);
+  if (periodLabel) {
+    if (pCfg.paymentStartDate && pCfg.paymentDueDate) {
+      lines.push(`🗓️ 集金期間: ${periodLabel}`);
+    } else if (pCfg.paymentStartDate) {
+      lines.push(`🗓️ 集金開始日: ${periodLabel}`);
+    } else {
+      lines.push(`🗓️ 支払期限: ${periodLabel}`);
+    }
+  }
+
+  const methodText = pCfg.allowedMethods
+    .map((m) => getSpecialEventPaymentMethodMeta(m).label)
+    .join("・");
+  if (methodText) {
+    lines.push(`💳 支払方法: ${methodText}`);
+  }
+
+  if (pCfg.paypayEnabled) {
+    lines.push("");
+    lines.push("📱 PayPay送金先（手数料0円）");
+    if (pCfg.paypayDisplayName) {
+      lines.push(`・受取人: ${pCfg.paypayDisplayName}`);
+    }
+    if (pCfg.paypayId) {
+      lines.push(`・PayPay ID: ${pCfg.paypayId}`);
+    }
+    if (pCfg.paypayLinkUrl) {
+      lines.push(`・送金リンク: ${pCfg.paypayLinkUrl}`);
+    }
+    lines.push("※ 送金後、下のURLから「支払済を申告する」をタップしてください");
+  }
+
+  if (pCfg.paymentGuide) {
+    lines.push("");
+    lines.push(`💬 お支払い案内:\n${pCfg.paymentGuide}`);
+  }
+
+  if (event.canViewResults !== false) {
+    const payableHouseholds = event.households.filter(
+      (hh) =>
+        hh.hasResponded &&
+        hh.totalFeeAmount > 0 &&
+        (event.mode === "survey" || hh.overallState === "attending")
+    );
+    if (payableHouseholds.length > 0 || event.summary.expectedFeeTotal > 0) {
+      const waitPart =
+        event.summary.reportedHouseholdCount > 0
+          ? `（確認待ち ${event.summary.reportedHouseholdCount}件）`
+          : "";
+      lines.push("");
+      lines.push(
+        `📊 集金状況: 受領済 ${event.summary.paidHouseholdCount}/${payableHouseholds.length}${unitMeta.countSuffix}${waitPart}`
+      );
+      lines.push(
+        `💰 予定総額: ${event.summary.expectedFeeTotal.toLocaleString()}円（受領済 ${event.summary.paidFeeTotal.toLocaleString()}円）`
+      );
+    }
+
+    if (includeUnpaidList) {
+      const unpaidList = payableHouseholds.filter(
+        (hh) => hh.paymentStatus === "unpaid"
+      );
+      if (unpaidList.length > 0) {
+        lines.push("");
+        lines.push(
+          `🙏 未申告（未払い）の方（${unpaidList.length}${unitMeta.countSuffix}）:`
+        );
+        for (const hh of unpaidList) {
+          lines.push(
+            `・${hh.householdLabel}（${hh.totalFeeAmount.toLocaleString()}円）`
+          );
+        }
+      }
+    }
+  }
+
+  if (pageUrl) {
+    lines.push("");
+    lines.push(`📲 PayPay送金・支払申告はこちら:\n${pageUrl}`);
   }
 
   return lines.join("\n");
@@ -4375,6 +4650,22 @@ export function buildSpecialEventSummaryLineText(params: {
 
   lines.push(`${cat.icon} 【集計状況】${event.title}（${teamName}）`);
   lines.push("━━━━━━━━━━━━━━");
+
+  if (event.status === "closed") {
+    lines.push(
+      event.useFeeCalculation && event.mode !== "date_poll"
+        ? "📌 状態: 回答締切・集金期間中"
+        : "📌 状態: 回答締切済"
+    );
+  } else if (event.status === "archived") {
+    lines.push("📌 状態: 終了");
+  }
+  if (event.useFeeCalculation && event.mode !== "date_poll") {
+    const periodLabel = formatSpecialEventPaymentPeriodLabel(event.paymentConfig);
+    if (periodLabel) {
+      lines.push(`🗓️ 集金期間: ${periodLabel}`);
+    }
+  }
 
   if (event.mode === "survey") {
     lines.push(
@@ -4850,6 +5141,8 @@ export function buildDemoSpecialEventsBundle(): {
     paypayQrImageUrl: "",
     paymentGuide:
       "PayPay送金の場合はメッセージに世帯名（例：山田家）を添えてご送金後、「支払済を申告」をタップしてください。",
+    paymentCollectionTiming: "immediate",
+    paymentStartDate: null,
     paymentDueDate: "2026-12-15",
   };
   const partyQuestions: SpecialEventQuestion[] = [
@@ -5544,6 +5837,44 @@ export function toHubSpecialEventSummary(
       ? myRespondedCount >= myEditableCount
       : Boolean(my?.hasResponded);
 
+  const paymentCfg = sanitizeSpecialEventPaymentConfig(ev.paymentConfig);
+  const collectionEval = resolveSpecialEventPaymentCollectionState({
+    status: ev.status,
+    publishState: ev.publishState ?? "published",
+    mode: ev.mode,
+    useFeeCalculation: ev.useFeeCalculation,
+    paymentConfig: paymentCfg,
+  });
+  const editableKeySet = new Set(ev.myEditableHouseholdKeys || []);
+  const myPayableRows =
+    editableKeySet.size > 0
+      ? ev.households.filter(
+          (h) =>
+            editableKeySet.has(h.householdKey) &&
+            h.hasResponded &&
+            h.totalFeeAmount > 0 &&
+            (ev.mode === "survey" || h.overallState === "attending")
+        )
+      : [];
+  const unpaidPayableRows = myPayableRows.filter(
+    (h) => h.paymentStatus === "unpaid"
+  );
+  const resolvedMyFeeAmount =
+    myPayableRows.length > 0
+      ? (unpaidPayableRows.length > 0 ? unpaidPayableRows : myPayableRows).reduce(
+          (sum, h) => sum + Math.max(0, h.totalFeeAmount),
+          0
+        )
+      : my?.totalFeeAmount || 0;
+  const resolvedMyPaymentStatus: SpecialEventPaymentStatus =
+    myPayableRows.length > 0
+      ? unpaidPayableRows.length > 0
+        ? "unpaid"
+        : myPayableRows.some((h) => h.paymentStatus === "reported")
+        ? "reported"
+        : "confirmed"
+      : my?.paymentStatus ?? "unpaid";
+
   return {
     id: ev.id,
     title: ev.title,
@@ -5607,11 +5938,14 @@ export function toHubSpecialEventSummary(
     myEditableCount,
     myOverallState: my?.overallState || "pending",
     myHeadcount: my?.totalHeadcount || 0,
-    myFeeAmount: my?.totalFeeAmount || 0,
+    myFeeAmount: resolvedMyFeeAmount,
     useFeeCalculation: ev.useFeeCalculation,
-    paypayEnabled: Boolean(
-      ev.useFeeCalculation && ev.paymentConfig?.paypayEnabled
-    ),
-    myPaymentStatus: my?.paymentStatus ?? "unpaid",
+    paypayEnabled: Boolean(ev.useFeeCalculation && paymentCfg.paypayEnabled),
+    myPaymentStatus: resolvedMyPaymentStatus,
+    paymentCollectionTiming: paymentCfg.paymentCollectionTiming,
+    paymentStartDate: paymentCfg.paymentStartDate,
+    paymentDueDate: paymentCfg.paymentDueDate,
+    paymentPeriodLabel: collectionEval.collectionPeriodLabel,
+    isPaymentCollectionOpen: collectionEval.canMemberReportPayment,
   };
 }
