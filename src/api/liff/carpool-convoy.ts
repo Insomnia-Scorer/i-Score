@@ -23,16 +23,23 @@ import {
   extractLatLngFromGoogleMapsUrl,
 } from "@/lib/google-maps";
 import {
+  buildOsrmBearingsParam,
   buildOsrmCoordinatesPath,
   buildStraightFallbackRoute,
   buildValhallaRouteRequestBody,
+  classifyRouteAnchorRole,
   deduplicateAdjacentPoints,
+  detectHighwayWaypointAnomalies,
   haversineMeters,
-  normalizeRouteWaypointsKey,
+  isHighwayFacilityRole,
+  isRelaxedRouteCleanerForWaypoints,
+  normalizeRouteAnchorsCacheKey,
   parseOsrmRouteResponse,
   parsePointsQueryParam,
+  parseRolesQueryParam,
   parseValhallaRouteResponse,
   type RoadRouteGeometryResult,
+  type RouteAnchorPoint,
 } from "@/lib/liff/carpool-route-geometry";
 import type { WorkerEnv } from "@/types/api";
 import type {
@@ -770,18 +777,26 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
       const trimmed = (rawName || "").trim();
       if (!trimmed) return null;
       const lower = trimmed.toLowerCase();
-      return (
+      const exactMatch =
         allVenues.find(
           (v) =>
             v.name.trim().toLowerCase() === lower ||
             (v.shortName && v.shortName.trim().toLowerCase() === lower)
-        ) ||
-        allVenues.find(
-          (v) =>
-            lower.includes(v.name.trim().toLowerCase()) ||
-            v.name.trim().toLowerCase().includes(lower)
-        ) ||
-        null
+        ) || null;
+      if (exactMatch) return exactMatch;
+
+      if (isHighwayFacilityRole(classifyRouteAnchorRole(trimmed, "waypoint"))) {
+        return null;
+      }
+
+      return (
+        allVenues.find((v) => {
+          const vName = v.name.trim().toLowerCase();
+          return (
+            vName.length >= 3 &&
+            (lower.includes(vName) || vName.includes(lower))
+          );
+        }) || null
       );
     };
 
@@ -1420,7 +1435,7 @@ async function fetchJsonWithTimeout(
 
 /**
  * GET /api/liff/carpool-convoy/route-geometry
- * 経由地・出発地・目的地を結ぶ道路沿いポリライン（Valhalla優先 + スナップ再試行 ➔ OSRMフォールバック、Edge Cache 24h）を返す
+ * 経由地・出発地・目的地を結ぶ道路沿いポリライン（Valhalla優先 + 役割別スナップ + ループ自動修復 ➔ OSRMフォールバック、Edge Cache 24h）を返す
  */
 liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
   try {
@@ -1456,7 +1471,22 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
       c.req.query("avoidTolls") === "1" ||
       c.req.query("avoidTolls") === "true";
 
-    const deduped = deduplicateAdjacentPoints(parsedPoints, 15);
+    const parsedRoles = parseRolesQueryParam(
+      c.req.query("roles"),
+      parsedPoints.length
+    );
+    const lastParsedIdx = parsedPoints.length - 1;
+    const anchors: RouteAnchorPoint[] = parsedPoints.map((pt, idx) => ({
+      lat: pt.lat,
+      lng: pt.lng,
+      role: parsedRoles
+        ? parsedRoles[idx]
+        : idx === 0 || idx === lastParsedIdx
+        ? "endpoint"
+        : "via",
+    }));
+
+    const deduped = deduplicateAdjacentPoints(anchors, 15);
     if (deduped.length < 2) {
       c.header("Cache-Control", "no-store");
       return c.json({
@@ -1485,11 +1515,11 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
       });
     }
 
-    const routeKey = normalizeRouteWaypointsKey(deduped);
+    const routeKey = normalizeRouteAnchorsCacheKey(deduped);
     const edgeCache = getRouteGeometryEdgeCache();
     const cacheReq = edgeCache
       ? new Request(
-          `${ROUTE_GEOMETRY_CACHE_ORIGIN}/v2/driving/${
+          `${ROUTE_GEOMETRY_CACHE_ORIGIN}/v3/driving/${
             avoidTolls ? "notoll" : "std"
           }/${encodeURIComponent(routeKey)}`,
           { method: "GET" }
@@ -1522,76 +1552,160 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
       }
     }
 
+    const intermediateHighwayIndices: number[] = [];
+    for (let i = 1; i < deduped.length - 1; i++) {
+      if (isHighwayFacilityRole(deduped[i].role)) {
+        intermediateHighwayIndices.push(i);
+      }
+    }
+
     let resolvedRoute: RoadRouteGeometryResult | null = null;
 
-    // 1. Primary: Japan-tuned OSM Valhalla Routing API (with anti-motorway snap filter)
+    // 1. Primary: Japan-tuned OSM Valhalla Routing API (with role-aware snap filter & radius)
     const valhallaHeaders = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
     };
-    const valhallaPass1 = await fetchJsonWithTimeout(
-      "https://valhalla1.openstreetmap.de/route",
-      {
-        method: "POST",
-        headers: valhallaHeaders,
-        body: JSON.stringify(
-          buildValhallaRouteRequestBody(deduped, {
-            avoidTolls,
-            useSnapFilter: true,
-          })
-        ),
-      },
-      4000
-    );
-    const parsedValhalla1 = valhallaPass1.ok
-      ? parseValhallaRouteResponse(valhallaPass1.data)
-      : null;
-    if (parsedValhalla1) {
-      resolvedRoute = { ...parsedValhalla1, source: "valhalla" };
-    } else if (valhallaPass1.status >= 400 && valhallaPass1.status < 500) {
-      // 2. Relaxed-snap retry when Pass 1 returned 4xx (e.g., pin on highway SA/PA)
-      const valhallaPass2 = await fetchJsonWithTimeout(
+
+    const fetchValhallaRoute = async (
+      pts: RouteAnchorPoint[],
+      useSnapFilter: boolean,
+      timeoutMs: number
+    ): Promise<{
+      route: Omit<RoadRouteGeometryResult, "source"> | null;
+      status: number;
+    }> => {
+      const res = await fetchJsonWithTimeout(
         "https://valhalla1.openstreetmap.de/route",
         {
           method: "POST",
           headers: valhallaHeaders,
           body: JSON.stringify(
-            buildValhallaRouteRequestBody(deduped, {
+            buildValhallaRouteRequestBody(pts, {
               avoidTolls,
-              useSnapFilter: false,
+              useSnapFilter,
             })
           ),
         },
-        3500
+        timeoutMs
       );
-      const parsedValhalla2 = valhallaPass2.ok
-        ? parseValhallaRouteResponse(valhallaPass2.data)
-        : null;
-      if (parsedValhalla2) {
-        resolvedRoute = { ...parsedValhalla2, source: "valhalla" };
+      return {
+        route: res.ok ? parseValhallaRouteResponse(res.data) : null,
+        status: res.status,
+      };
+    };
+
+    const valhallaPass1 = await fetchValhallaRoute(deduped, true, 4000);
+    if (valhallaPass1.route) {
+      resolvedRoute = { ...valhallaPass1.route, source: "valhalla" };
+    } else if (valhallaPass1.status >= 400 && valhallaPass1.status < 500) {
+      // 2. Relaxed-snap retry when Pass 1 returned 4xx (e.g., strict filter missed highway/SA link)
+      const valhallaPass2 = await fetchValhallaRoute(deduped, false, 3500);
+      if (valhallaPass2.route) {
+        resolvedRoute = { ...valhallaPass2.route, source: "valhalla" };
       }
     }
 
-    // 3. Secondary fallback: Hardened OSRM (continue_straight=true & alternatives=true)
-    if (!resolvedRoute) {
-      const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${buildOsrmCoordinatesPath(
+    // Highway Snap-Loop Anomaly Repair (Valhalla)
+    if (resolvedRoute && intermediateHighwayIndices.length > 0) {
+      const valhallaAnomaly = detectHighwayWaypointAnomalies(
+        resolvedRoute.path,
         deduped
-      )}?overview=full&geometries=polyline&steps=false&alternatives=true&continue_straight=true`;
-      const osrmRes = await fetchJsonWithTimeout(
-        osrmUrl,
-        {
-          method: "GET",
-          headers: {
-            Accept: "application/json",
-            "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
-          },
-        },
-        4000
       );
-      const parsedOsrm = osrmRes.ok ? parseOsrmRouteResponse(osrmRes.data) : null;
-      if (parsedOsrm) {
-        resolvedRoute = { ...parsedOsrm, source: "osrm" };
+      if (valhallaAnomaly.hasAnomaly) {
+        const omitSet = new Set(
+          valhallaAnomaly.flaggedAnchorIndices.length > 0
+            ? valhallaAnomaly.flaggedAnchorIndices
+            : intermediateHighwayIndices
+        );
+        const relaxedPoints = deduped.filter((_, idx) => !omitSet.has(idx));
+        const omittedAnchors = deduped.filter((_, idx) => omitSet.has(idx));
+        if (relaxedPoints.length >= 2 && omittedAnchors.length > 0) {
+          const relaxedValhalla = await fetchValhallaRoute(
+            relaxedPoints,
+            true,
+            3500
+          );
+          if (
+            relaxedValhalla.route &&
+            isRelaxedRouteCleanerForWaypoints({
+              originalRoute: resolvedRoute,
+              relaxedRoute: relaxedValhalla.route,
+              omittedAnchors,
+              allAnchors: deduped,
+              originalHadAnomaly: true,
+            })
+          ) {
+            resolvedRoute = { ...relaxedValhalla.route, source: "valhalla" };
+          }
+        }
+      }
+    }
+
+    // 3. Secondary fallback: Hardened OSRM (continue_straight=true, alternatives=true, highway bearings)
+    if (!resolvedRoute) {
+      const osrmHeaders = {
+        Accept: "application/json",
+        "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
+      };
+      const fetchOsrmRoute = async (
+        pts: RouteAnchorPoint[],
+        withBearings: boolean
+      ): Promise<Omit<RoadRouteGeometryResult, "source"> | null> => {
+        const bearingsParam = withBearings ? buildOsrmBearingsParam(pts) : null;
+        const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${buildOsrmCoordinatesPath(
+          pts
+        )}?overview=full&geometries=polyline&steps=false&alternatives=true&continue_straight=true${
+          bearingsParam ? `&bearings=${encodeURIComponent(bearingsParam)}` : ""
+        }`;
+        const osrmRes = await fetchJsonWithTimeout(
+          osrmUrl,
+          { method: "GET", headers: osrmHeaders },
+          4000
+        );
+        return osrmRes.ok ? parseOsrmRouteResponse(osrmRes.data) : null;
+      };
+
+      const initialBearings = buildOsrmBearingsParam(deduped);
+      let osrmRoute = await fetchOsrmRoute(deduped, Boolean(initialBearings));
+      if (!osrmRoute && initialBearings) {
+        osrmRoute = await fetchOsrmRoute(deduped, false);
+      }
+
+      if (osrmRoute && intermediateHighwayIndices.length > 0) {
+        const osrmAnomaly = detectHighwayWaypointAnomalies(
+          osrmRoute.path,
+          deduped
+        );
+        if (osrmAnomaly.hasAnomaly) {
+          const omitSet = new Set(
+            osrmAnomaly.flaggedAnchorIndices.length > 0
+              ? osrmAnomaly.flaggedAnchorIndices
+              : intermediateHighwayIndices
+          );
+          const relaxedPoints = deduped.filter((_, idx) => !omitSet.has(idx));
+          const omittedAnchors = deduped.filter((_, idx) => omitSet.has(idx));
+          if (relaxedPoints.length >= 2 && omittedAnchors.length > 0) {
+            const relaxedOsrm = await fetchOsrmRoute(relaxedPoints, true);
+            if (
+              relaxedOsrm &&
+              isRelaxedRouteCleanerForWaypoints({
+                originalRoute: osrmRoute,
+                relaxedRoute: relaxedOsrm,
+                omittedAnchors,
+                allAnchors: deduped,
+                originalHadAnomaly: true,
+              })
+            ) {
+              osrmRoute = relaxedOsrm;
+            }
+          }
+        }
+      }
+
+      if (osrmRoute) {
+        resolvedRoute = { ...osrmRoute, source: "osrm" };
       }
     }
 

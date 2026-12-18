@@ -25,6 +25,95 @@ export interface RoadRouteGeometryResult {
   source: RoadRouteSource;
 }
 
+export type RouteAnchorRole = "endpoint" | "jct" | "ic" | "sa_pa" | "via";
+
+export interface RouteAnchorPoint extends LatLngPoint {
+  role?: RouteAnchorRole;
+}
+
+const VALID_ROUTE_ANCHOR_ROLES = new Set<RouteAnchorRole>([
+  "endpoint",
+  "jct",
+  "ic",
+  "sa_pa",
+  "via",
+]);
+
+function normalizeHighwayClassificationInput(raw: string): string {
+  return raw
+    .replace(/[Ａ-Ｚａ-ｚ０-９]/g, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+    )
+    .replace(/\u3000/g, " ")
+    .trim();
+}
+
+export function classifyRouteAnchorRole(
+  name: string | null | undefined,
+  kind: "origin" | "waypoint" | "destination"
+): RouteAnchorRole {
+  const normalized =
+    typeof name === "string" ? normalizeHighwayClassificationInput(name) : "";
+  if (normalized) {
+    if (
+      normalized.includes("ジャンクション") ||
+      /(?:^|[^A-Za-z])JCT(?:$|[^A-Za-z])/i.test(normalized)
+    ) {
+      return "jct";
+    }
+    if (
+      normalized.includes("インターチェンジ") ||
+      normalized.includes("スマートインター") ||
+      /スマートIC/i.test(normalized) ||
+      /インター(?!ネット)/.test(normalized) ||
+      normalized.includes("出入口") ||
+      normalized.includes("ランプ") ||
+      normalized.includes("料金所") ||
+      /(?:^|[^A-Za-z])S?IC(?:$|[^A-Za-z])/i.test(normalized)
+    ) {
+      return "ic";
+    }
+    if (
+      normalized.includes("サービスエリア") ||
+      normalized.includes("パーキングエリア") ||
+      normalized.includes("ハイウェイオアシス") ||
+      /(?:^|[^A-Za-z])(?:SA|PA)(?:$|[^A-Za-z])/i.test(normalized)
+    ) {
+      return "sa_pa";
+    }
+  }
+  return kind === "waypoint" ? "via" : "endpoint";
+}
+
+export function isHighwayFacilityRole(
+  role: RouteAnchorRole | undefined
+): boolean {
+  return role === "jct" || role === "ic" || role === "sa_pa";
+}
+
+export function serializeRolesQueryParam(
+  roles: ReadonlyArray<RouteAnchorRole>
+): string {
+  return roles.join(",");
+}
+
+export function parseRolesQueryParam(
+  raw: string | null | undefined,
+  expectedLength: number
+): RouteAnchorRole[] | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(",").map((s) => s.trim() as RouteAnchorRole);
+  if (parts.length !== expectedLength) return null;
+  for (const role of parts) {
+    if (!VALID_ROUTE_ANCHOR_ROLES.has(role)) {
+      return null;
+    }
+  }
+  return parts;
+}
+
 export const MIN_ROUTE_POINTS = 2;
 export const MAX_ROUTE_POINTS = 10;
 export const DEFAULT_MAX_SIMPLIFIED_PATH_POINTS = 900;
@@ -90,17 +179,17 @@ export function parsePointsQueryParam(
   return result;
 }
 
-export function deduplicateAdjacentPoints(
-  points: ReadonlyArray<LatLngPoint>,
+export function deduplicateAdjacentPoints<T extends LatLngPoint>(
+  points: ReadonlyArray<T>,
   minDistanceMeters = 15
-): LatLngPoint[] {
+): T[] {
   if (points.length === 0) return [];
-  const result: LatLngPoint[] = [{ lat: points[0].lat, lng: points[0].lng }];
+  const result: T[] = [{ ...points[0] }];
   for (let i = 1; i < points.length; i++) {
     const curr = points[i];
     const prev = result[result.length - 1];
     if (haversineMeters(prev, curr) >= minDistanceMeters) {
-      result.push({ lat: curr.lat, lng: curr.lng });
+      result.push({ ...curr });
     }
   }
   return result;
@@ -112,6 +201,21 @@ export function normalizeRouteWaypointsKey(
   return points
     .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
     .join(";");
+}
+
+export function normalizeRouteAnchorsCacheKey(
+  points: ReadonlyArray<RouteAnchorPoint>
+): string {
+  const base = normalizeRouteWaypointsKey(points);
+  if (points.length === 0) return base;
+  const lastIdx = points.length - 1;
+  const roles = points.map(
+    (p, i) => p.role ?? (i === 0 || i === lastIdx ? "endpoint" : "via")
+  );
+  if (roles.some((r) => isHighwayFacilityRole(r))) {
+    return `${base}|${roles.join(",")}`;
+  }
+  return base;
 }
 
 export function decodeEncodedPolyline(
@@ -311,6 +415,80 @@ export function simplifyRoutePath(
   return simplified;
 }
 
+export function computeBearingDeg(from: LatLngPoint, to: LatLngPoint): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const lat1 = toRad(from.lat);
+  const lat2 = toRad(to.lat);
+  const dLng = toRad(to.lng - from.lng);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  const deg = (Math.atan2(y, x) * 180) / Math.PI;
+  return (deg + 360) % 360;
+}
+
+export function angularDiffDeg(a: number, b: number): number {
+  return Math.abs(((((a - b) % 360) + 540) % 360) - 180);
+}
+
+export function distancePointToSegmentMeters(
+  p: LatLngPoint,
+  a: LatLngPoint,
+  b: LatLngPoint
+): number {
+  const midLatRad = (((a.lat + b.lat) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.1, Math.cos(midLatRad));
+  const metersPerDegLat = 111_320;
+  const metersPerDegLng = metersPerDegLat * cosLat;
+
+  const ax = a.lng * metersPerDegLng;
+  const ay = a.lat * metersPerDegLat;
+  const bx = b.lng * metersPerDegLng;
+  const by = b.lat * metersPerDegLat;
+  const px = p.lng * metersPerDegLng;
+  const py = p.lat * metersPerDegLat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)
+  );
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+export function minDistancePointToPathMeters(
+  point: LatLngPoint,
+  path: ReadonlyArray<LatLngPoint>
+): { distanceMeters: number; closestIndex: number } {
+  if (path.length === 0) {
+    return { distanceMeters: Number.POSITIVE_INFINITY, closestIndex: -1 };
+  }
+  if (path.length === 1) {
+    return { distanceMeters: haversineMeters(point, path[0]), closestIndex: 0 };
+  }
+
+  let minDist = Number.POSITIVE_INFINITY;
+  let closestIdx = 0;
+
+  for (let i = 0; i < path.length - 1; i++) {
+    const d = distancePointToSegmentMeters(point, path[i], path[i + 1]);
+    if (d < minDist) {
+      minDist = d;
+      const dA = haversineMeters(point, path[i]);
+      const dB = haversineMeters(point, path[i + 1]);
+      closestIdx = dA <= dB ? i : i + 1;
+    }
+  }
+
+  return { distanceMeters: minDist, closestIndex: closestIdx };
+}
+
 /**
  * OSRM API は `lng,lat` 順で座標を受け取る点に注意
  */
@@ -320,6 +498,29 @@ export function buildOsrmCoordinatesPath(
   return points
     .map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`)
     .join(";");
+}
+
+export function buildOsrmBearingsParam(
+  points: ReadonlyArray<RouteAnchorPoint>
+): string | null {
+  if (points.length < 3) return null;
+  const slots = new Array<string>(points.length).fill("");
+  let hasAny = false;
+
+  for (let i = 1; i < points.length - 1; i++) {
+    if (!isHighwayFacilityRole(points[i].role)) continue;
+    const inBear = computeBearingDeg(points[i - 1], points[i]);
+    const outBear = computeBearingDeg(points[i], points[i + 1]);
+    if (angularDiffDeg(inBear, outBear) <= 55) {
+      const overallBear = Math.round(
+        computeBearingDeg(points[i - 1], points[i + 1])
+      ) % 360;
+      slots[i] = `${overallBear},65`;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? slots.join(";") : null;
 }
 
 export function parseOsrmRouteResponse(
@@ -418,16 +619,31 @@ export interface ValhallaRouteOptions {
   useSnapFilter?: boolean;
 }
 
+export type ValhallaRoadClass =
+  | "motorway"
+  | "trunk"
+  | "primary"
+  | "secondary"
+  | "tertiary"
+  | "unclassified"
+  | "residential"
+  | "service_other";
+
+export interface ValhallaSearchFilter {
+  min_road_class?: ValhallaRoadClass;
+  max_road_class?: ValhallaRoadClass;
+  exclude_tunnel?: boolean;
+  exclude_ramp?: boolean;
+  exclude_closures?: boolean;
+}
+
 export interface ValhallaLocationEntry {
   lat: number;
   lon: number;
-  type: "break";
-  search_filter?: {
-    max_road_class: "trunk";
-    exclude_tunnel: boolean;
-    exclude_ramp: boolean;
-    exclude_closures: boolean;
-  };
+  type: "break" | "through";
+  radius?: number;
+  rank_candidates?: boolean;
+  search_filter?: ValhallaSearchFilter;
 }
 
 export interface ValhallaRouteRequestBody {
@@ -451,28 +667,69 @@ export interface ValhallaRouteRequestBody {
 }
 
 export function buildValhallaRouteRequestBody(
-  points: ReadonlyArray<LatLngPoint>,
+  points: ReadonlyArray<RouteAnchorPoint>,
   options?: ValhallaRouteOptions
 ): ValhallaRouteRequestBody {
   const avoidTolls = Boolean(options?.avoidTolls);
   const useSnapFilter = options?.useSnapFilter ?? true;
+  const hasHighwayAnchors = points.some((p) => isHighwayFacilityRole(p.role));
+  const lastIdx = points.length - 1;
 
   return {
-    locations: points.map((p) => {
-      const base: ValhallaLocationEntry = {
+    locations: points.map((p, idx) => {
+      const isTerminal = idx === 0 || idx === lastIdx;
+      const role: RouteAnchorRole = p.role ?? (isTerminal ? "endpoint" : "via");
+      const entry: ValhallaLocationEntry = {
         lat: p.lat,
         lon: p.lng,
-        type: "break",
+        type: isTerminal ? "break" : "through",
       };
-      if (useSnapFilter) {
-        base.search_filter = {
-          max_road_class: "trunk",
-          exclude_tunnel: true,
-          exclude_ramp: true,
-          exclude_closures: true,
-        };
+
+      if (role === "jct" || role === "ic") {
+        entry.radius = 350;
+        entry.rank_candidates = false;
+      } else if (role === "sa_pa") {
+        entry.radius = 300;
+        entry.rank_candidates = false;
+      } else if (!isTerminal) {
+        entry.radius = 120;
+        entry.rank_candidates = false;
+      } else {
+        entry.radius = 60;
       }
-      return base;
+
+      if (useSnapFilter) {
+        if (role === "jct") {
+          entry.search_filter = {
+            min_road_class: "trunk",
+            exclude_tunnel: false,
+            exclude_ramp: false,
+            exclude_closures: true,
+          };
+        } else if (role === "ic") {
+          entry.search_filter = {
+            min_road_class: "secondary",
+            exclude_tunnel: false,
+            exclude_ramp: false,
+            exclude_closures: true,
+          };
+        } else if (role === "sa_pa") {
+          entry.search_filter = {
+            exclude_tunnel: false,
+            exclude_ramp: false,
+            exclude_closures: true,
+          };
+        } else {
+          entry.search_filter = {
+            max_road_class: "trunk",
+            exclude_tunnel: true,
+            exclude_ramp: true,
+            exclude_closures: true,
+          };
+        }
+      }
+
+      return entry;
     }),
     costing: "auto",
     costing_options: {
@@ -483,9 +740,9 @@ export function buildValhallaRouteRequestBody(
         service_factor: 3.0,
         destination_only_penalty: 300,
         exclude_unpaved: true,
-        use_highways: avoidTolls ? 0.15 : 0.85,
-        use_tolls: avoidTolls ? 0.0 : 0.55,
-        toll_booth_penalty: avoidTolls ? 1800 : 30,
+        use_highways: avoidTolls ? 0.15 : hasHighwayAnchors ? 0.95 : 0.85,
+        use_tolls: avoidTolls ? 0.0 : hasHighwayAnchors ? 0.9 : 0.55,
+        toll_booth_penalty: avoidTolls ? 1800 : hasHighwayAnchors ? 0 : 30,
         shortest: false,
       },
     },
@@ -765,6 +1022,251 @@ export function extractGoogleDirectionsRoute(
     durationSeconds,
     legs,
   };
+}
+
+export interface RouteAnomalyReport {
+  hasAnomaly: boolean;
+  flaggedAnchorIndices: number[];
+  hasBacktrackLoop: boolean;
+  hasWaypointHairpin: boolean;
+}
+
+function samplePathPointAtBackArc(
+  path: ReadonlyArray<LatLngPoint>,
+  cumDist: ReadonlyArray<number>,
+  fromIdx: number,
+  minArcMeters: number,
+  maxArcMeters: number
+): LatLngPoint | null {
+  if (fromIdx <= 0) return null;
+  for (let i = fromIdx - 1; i >= 0; i--) {
+    const arc = cumDist[fromIdx] - cumDist[i];
+    if (arc >= minArcMeters) {
+      if (arc <= maxArcMeters) {
+        return path[i];
+      }
+      // 簡略化等で1セグメントが極端に長い場合はセグメント上の300m地点を補間
+      if (i === fromIdx - 1) {
+        const segLen = cumDist[fromIdx] - cumDist[i];
+        if (segLen > 0) {
+          const t = Math.min(1, 300 / segLen);
+          return {
+            lat: path[fromIdx].lat + (path[i].lat - path[fromIdx].lat) * t,
+            lng: path[fromIdx].lng + (path[i].lng - path[fromIdx].lng) * t,
+          };
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function samplePathPointAtForwardArc(
+  path: ReadonlyArray<LatLngPoint>,
+  cumDist: ReadonlyArray<number>,
+  fromIdx: number,
+  minArcMeters: number,
+  maxArcMeters: number
+): LatLngPoint | null {
+  if (fromIdx < 0 || fromIdx >= path.length - 1) return null;
+  for (let i = fromIdx + 1; i < path.length; i++) {
+    const arc = cumDist[i] - cumDist[fromIdx];
+    if (arc >= minArcMeters) {
+      if (arc <= maxArcMeters) {
+        return path[i];
+      }
+      if (i === fromIdx + 1) {
+        const segLen = cumDist[i] - cumDist[fromIdx];
+        if (segLen > 0) {
+          const t = Math.min(1, 300 / segLen);
+          return {
+            lat: path[fromIdx].lat + (path[i].lat - path[fromIdx].lat) * t,
+            lng: path[fromIdx].lng + (path[i].lng - path[fromIdx].lng) * t,
+          };
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export function detectHighwayWaypointAnomalies(
+  path: ReadonlyArray<LatLngPoint>,
+  anchors: ReadonlyArray<RouteAnchorPoint>
+): RouteAnomalyReport {
+  const highwayIndices: number[] = [];
+  for (let i = 1; i < anchors.length - 1; i++) {
+    if (isHighwayFacilityRole(anchors[i].role)) {
+      highwayIndices.push(i);
+    }
+  }
+
+  if (path.length < 3 || highwayIndices.length === 0) {
+    return {
+      hasAnomaly: false,
+      flaggedAnchorIndices: [],
+      hasBacktrackLoop: false,
+      hasWaypointHairpin: false,
+    };
+  }
+
+  const cumDist = new Array<number>(path.length);
+  cumDist[0] = 0;
+  for (let i = 1; i < path.length; i++) {
+    cumDist[i] = cumDist[i - 1] + haversineMeters(path[i - 1], path[i]);
+  }
+  const totalLen = cumDist[path.length - 1];
+
+  const anchorClosestMap = new Map<number, number>();
+  const mandatoryIndices = new Set<number>([0, path.length - 1]);
+  for (const k of highwayIndices) {
+    const { closestIndex } = minDistancePointToPathMeters(anchors[k], path);
+    if (closestIndex >= 0) {
+      anchorClosestMap.set(k, closestIndex);
+      mandatoryIndices.add(closestIndex);
+    }
+  }
+
+  const minStepMeters = Math.max(80, totalLen / 380);
+  const sampleIndices: number[] = [];
+  let lastKeptDist = -minStepMeters;
+  for (let i = 0; i < path.length; i++) {
+    if (
+      mandatoryIndices.has(i) ||
+      cumDist[i] - lastKeptDist >= minStepMeters
+    ) {
+      sampleIndices.push(i);
+      if (!mandatoryIndices.has(i) || i === 0) {
+        lastKeptDist = cumDist[i];
+      }
+    }
+  }
+
+  const samples = sampleIndices.map((idx) => path[idx]);
+  const sampleCumDist = sampleIndices.map((idx) => cumDist[idx]);
+
+  const flaggedSet = new Set<number>();
+  let hasBacktrackLoop = false;
+  let hasWaypointHairpin = false;
+
+  const isTerminalClose = haversineMeters(path[0], path[path.length - 1]) <= 800;
+
+  // チェック1: 反対車線・隣ICまでのUターン往復ループ（大橋JCT等の螺旋ループはmaxExcursionで除外）
+  for (let i = 0; i < samples.length - 2; i++) {
+    for (let j = i + 2; j < samples.length; j++) {
+      const arcLen = sampleCumDist[j] - sampleCumDist[i];
+      if (arcLen < 1200) continue;
+      if (arcLen > 40_000) break;
+
+      if (isTerminalClose && i <= 2 && j >= samples.length - 3) {
+        continue;
+      }
+
+      const neckDist = haversineMeters(samples[i], samples[j]);
+      if (neckDist > 220) continue;
+
+      let maxExcursion = 0;
+      for (let m = i + 1; m < j; m++) {
+        const d = haversineMeters(samples[i], samples[m]);
+        if (d > maxExcursion) maxExcursion = d;
+      }
+      if (maxExcursion < 380) continue;
+
+      hasBacktrackLoop = true;
+      const loopSlice = samples.slice(i, j + 1);
+      for (const k of highwayIndices) {
+        if (minDistancePointToPathMeters(anchors[k], loopSlice).distanceMeters <= 1500) {
+          flaggedSet.add(k);
+        }
+      }
+    }
+  }
+
+  // チェック2: 高速JCT/IC直近での180度ヘアピン折り返し
+  for (const k of highwayIndices) {
+    const closestIdx = anchorClosestMap.get(k);
+    if (closestIdx === undefined || closestIdx < 0) continue;
+
+    const pBack = samplePathPointAtBackArc(path, cumDist, closestIdx, 220, 700);
+    const pFwd = samplePathPointAtForwardArc(path, cumDist, closestIdx, 220, 700);
+    if (!pBack || !pFwd) continue;
+
+    if (
+      haversineMeters(pBack, path[closestIdx]) < 150 ||
+      haversineMeters(path[closestIdx], pFwd) < 150
+    ) {
+      continue;
+    }
+
+    const inBearing = computeBearingDeg(pBack, path[closestIdx]);
+    const outBearing = computeBearingDeg(path[closestIdx], pFwd);
+    const turnAngle = angularDiffDeg(inBearing, outBearing);
+    const chordDist = haversineMeters(pBack, pFwd);
+
+    const anchorInBearing = computeBearingDeg(anchors[k - 1], anchors[k]);
+    const anchorOutBearing = computeBearingDeg(anchors[k], anchors[k + 1]);
+    const anchorTurn = angularDiffDeg(anchorInBearing, anchorOutBearing);
+
+    if (turnAngle >= 150 && chordDist <= 180 && anchorTurn < 130) {
+      hasWaypointHairpin = true;
+      flaggedSet.add(k);
+    }
+  }
+
+  return {
+    hasAnomaly: hasBacktrackLoop || hasWaypointHairpin,
+    flaggedAnchorIndices: Array.from(flaggedSet).sort((a, b) => a - b),
+    hasBacktrackLoop,
+    hasWaypointHairpin,
+  };
+}
+
+export function isRelaxedRouteCleanerForWaypoints(params: {
+  originalRoute: Omit<RoadRouteGeometryResult, "source">;
+  relaxedRoute: Omit<RoadRouteGeometryResult, "source">;
+  omittedAnchors: ReadonlyArray<RouteAnchorPoint>;
+  allAnchors: ReadonlyArray<RouteAnchorPoint>;
+  originalHadAnomaly: boolean;
+}): boolean {
+  const {
+    originalRoute,
+    relaxedRoute,
+    omittedAnchors,
+    allAnchors,
+    originalHadAnomaly,
+  } = params;
+
+  if (relaxedRoute.path.length < 2) return false;
+
+  let prevClosestIndex = -1;
+  for (const anchor of omittedAnchors) {
+    const threshold =
+      anchor.role === "jct" ? 900 : anchor.role === "ic" ? 800 : 550;
+    const { distanceMeters, closestIndex } = minDistancePointToPathMeters(
+      anchor,
+      relaxedRoute.path
+    );
+    if (distanceMeters > threshold || closestIndex < prevClosestIndex) {
+      return false;
+    }
+    prevClosestIndex = closestIndex;
+  }
+
+  if (detectHighwayWaypointAnomalies(relaxedRoute.path, allAnchors).hasAnomaly) {
+    return false;
+  }
+
+  if (originalHadAnomaly) {
+    return relaxedRoute.distanceMeters <= originalRoute.distanceMeters * 1.05;
+  }
+
+  return (
+    relaxedRoute.distanceMeters <= originalRoute.distanceMeters - 400 &&
+    (relaxedRoute.distanceMeters <= originalRoute.distanceMeters * 0.94 ||
+      relaxedRoute.durationSeconds <= originalRoute.durationSeconds - 60)
+  );
 }
 
 export function buildStraightFallbackRoute(
