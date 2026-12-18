@@ -2872,6 +2872,31 @@ export function CarpoolConvoyLiveMap({
     </div>
   );
 
+  const renderStatusStampGrid = () => (
+    <div className="grid grid-cols-4 gap-1.5">
+      {STAMP_OPTIONS.map((st) => {
+        const currentLiveStatus = snapshot?.states[myCarpoolId]?.status;
+        const isActive =
+          (isBroadcasting || currentLiveStatus === "arrived") &&
+          (currentLiveStatus || myDraftStatus) === st.status;
+        return (
+          <button
+            key={st.status}
+            type="button"
+            onClick={() => void handleSelectStamp(st.status)}
+            className={`h-9 px-1.5 rounded-xl border text-xs font-black transition-all active:scale-95 cursor-pointer ${
+              isActive
+                ? "bg-[#0f172a] text-white border-[#0f172a] shadow-2xs"
+                : "bg-card text-foreground border-border hover:bg-muted"
+            }`}
+          >
+            {st.buttonLabel}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   const renderMapToolbar = (compactFullscreen: boolean) => (
     <div className="px-3 py-2 bg-muted/60 flex flex-wrap items-center justify-between gap-2">
       {useRealGoogleMap ? (
@@ -3676,29 +3701,7 @@ export function CarpoolConvoyLiveMap({
                           ワンタップ状況スタンプ（文字入力不要）
                         </span>
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {STAMP_OPTIONS.map((st) => {
-                          const currentLiveStatus =
-                            snapshot?.states[myCarpoolId]?.status;
-                          const isActive =
-                            (isBroadcasting || currentLiveStatus === "arrived") &&
-                            (currentLiveStatus || myDraftStatus) === st.status;
-                          return (
-                            <button
-                              key={st.status}
-                              type="button"
-                              onClick={() => void handleSelectStamp(st.status)}
-                              className={`h-9 px-1.5 rounded-xl border text-xs font-black transition-all active:scale-95 cursor-pointer ${
-                                isActive
-                                  ? "bg-[#0f172a] text-white border-[#0f172a] shadow-2xs"
-                                  : "bg-card text-foreground border-border hover:bg-muted"
-                              }`}
-                            >
-                              {st.buttonLabel}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {renderStatusStampGrid()}
                     </div>
                   )}
                 </>
@@ -3863,6 +3866,11 @@ export function CarpoolConvoyLiveMap({
                 >
                   {direction === "outbound" ? "行き便" : "帰り便"}
                 </span>
+                {isBroadcasting && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 text-[10px] font-black shrink-0">
+                    発信中
+                  </span>
+                )}
                 <span className="text-xs font-black text-white truncate tabular-nums">
                   {hasRouteSummary
                     ? `${routeDistanceLabel} ・ ${routeDurationLabel}`
@@ -3939,34 +3947,131 @@ export function CarpoolConvoyLiveMap({
               )}
             </div>
 
-            {/* 下部コンパクトフッター：号車フォーカス切替 ＋ 選択号車ステータス ＋ 音声ナビ */}
-            <div className="px-3 pt-2 pb-[max(env(safe-area-inset-bottom),12px)] border-t border-border bg-card space-y-2 shrink-0">
-              {enrichedCars.length > 0 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                  {enrichedCars.map((item) => {
-                    const isSelected = item.car.carNumber === selectedCarNumber;
-                    return (
-                      <button
-                        key={`fs-car-${item.car.carpoolId}`}
-                        type="button"
-                        onClick={() => handleSelectCarAndFocus(item.car.carNumber)}
-                        className={`px-2.5 py-1 rounded-xl border text-[11px] font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
-                          isSelected
-                            ? "bg-[#0f172a] text-white border-[#0f172a]"
-                            : "bg-muted/60 text-foreground border-border hover:bg-muted"
-                        }`}
-                      >
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: item.visual.pinFill }}
-                        />
-                        <span className="tabular-nums">
-                          {item.car.carNumber}号車
-                        </span>
-                        {item.car.isCargo && <span>📦</span>}
-                      </button>
-                    );
-                  })}
+            {/* 下部コンパクトフッター：号車フォーカス切替 ＋ 共有トグル ＋ 状況スタンプ ＋ 選択号車 ＋ 音声ナビ */}
+            <div className="px-3 pt-2 pb-[max(env(safe-area-inset-bottom),12px)] border-t border-border bg-card space-y-1.5 shrink-0">
+              {(enrichedCars.length > 0 || (canShareConvoyLocation && myCarpoolId)) && (
+                <div className="flex items-center justify-between gap-2">
+                  {enrichedCars.length > 0 ? (
+                    <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 px-0.5 min-w-0 flex-1">
+                      {enrichedCars.map((item) => {
+                        const isSelected = item.car.carNumber === selectedCarNumber;
+                        const isMyCar = item.car.carpoolId === myCarpoolId;
+                        return (
+                          <button
+                            key={`fs-car-${item.car.carpoolId}`}
+                            type="button"
+                            onClick={() => handleSelectCarAndFocus(item.car.carNumber)}
+                            className={`px-2.5 py-1 rounded-xl border text-[11px] font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
+                              isSelected
+                                ? "bg-[#0f172a] text-white border-[#0f172a]"
+                                : "bg-muted/60 text-foreground border-border hover:bg-muted"
+                            } ${isMyCar ? "ring-1 ring-teal-500" : ""}`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: item.visual.pinFill }}
+                            />
+                            <span className="tabular-nums">
+                              {item.car.carNumber}号車
+                            </span>
+                            {item.car.isCargo && <span>📦</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex-1" />
+                  )}
+
+                  {canShareConvoyLocation && myCarpoolId && (
+                    <button
+                      type="button"
+                      onClick={handleToggleSharing}
+                      className={`h-7 px-2.5 rounded-xl text-[11px] font-black flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                        isBroadcasting
+                          ? "bg-teal-600 hover:bg-teal-700 text-white"
+                          : "bg-[#0f172a] hover:bg-slate-800 text-white"
+                      }`}
+                    >
+                      <Radio className="w-3 h-3 shrink-0" />
+                      <span>{isBroadcasting ? "共有 ON" : "発信開始"}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {canShareConvoyLocation &&
+                (myCarpoolId ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-black text-muted-foreground">
+                      <span className="truncate">
+                        {(() => {
+                          const myCar = cars.find(
+                            (c) => c.carpoolId === myCarpoolId
+                          );
+                          return myCar
+                            ? `${myCar.carNumber}号車 状況スタンプ`
+                            : "ワンタップ状況スタンプ";
+                        })()}
+                      </span>
+                      {!isBroadcasting && cars.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setMyCarpoolId("")}
+                          className="text-[10.5px] font-black text-[#1A73E8] hover:underline shrink-0 cursor-pointer"
+                        >
+                          号車変更
+                        </button>
+                      )}
+                    </div>
+                    {renderStatusStampGrid()}
+                  </div>
+                ) : (
+                  cars.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-black text-muted-foreground shrink-0">
+                        自分の号車
+                      </span>
+                      <LiffSelect
+                        value={myCarpoolId}
+                        disabled={isBroadcasting}
+                        onChange={(nextId) => {
+                          setMyCarpoolId(nextId);
+                          const c = cars.find((item) => item.carpoolId === nextId);
+                          if (c) setSelectedCarNumber(c.carNumber);
+                        }}
+                        options={[
+                          ...cars.map((car) => ({
+                            value: car.carpoolId,
+                            label: `${car.carNumber}号車: ${car.driverName}`,
+                            badge: car.isCargo ? "道具車" : undefined,
+                            badgeTone: "amber" as const,
+                            sublabel: car.carModel
+                              ? `${car.carModel}（乗車 ${car.passengers.length}/${car.capacity}名）`
+                              : `乗車 ${car.passengers.length}/${car.capacity}名`,
+                          })),
+                          {
+                            value: "",
+                            label: "現地待機・乗車なし（閲覧のみ）",
+                            sublabel:
+                              "現在地の発信は行わず、隊列マップの閲覧のみ行います",
+                          },
+                        ]}
+                        title="自分の号車を選択"
+                        subtitle="運転手・同乗者のどちらからでも号車の位置を共有できます"
+                        ariaLabel="自分の号車を選択"
+                        accent="teal"
+                        size="sm"
+                        searchable={false}
+                        className="min-w-0 flex-1 h-8"
+                      />
+                    </div>
+                  )
+                ))}
+
+              {canShareConvoyLocation && gpsErrorMsg && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-[11px] font-bold leading-snug">
+                  {gpsErrorMsg}
                 </div>
               )}
 
