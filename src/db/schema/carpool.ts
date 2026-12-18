@@ -51,6 +51,7 @@ export const eventCarpoolSettings = sqliteTable("event_carpool_settings", {
   gasolinePrice: integer("gasoline_price").default(170), // ガソリン時価単価 (レギュラーガソリン1Lあたり円)
   splitMethod: text("split_method").$type<"by_car" | "by_team">().default("by_team"), // 車ごとに割り勘 / 全体で均等割り
   noParentChild: integer("no_parent_child", { mode: "boolean" }).default(true), // 親子同乗禁止ルールを適用するか
+  routeConfigJson: text("route_config_json"), // 🗺️ 出発地・経由地・解散場所・ルートメモ設定JSON
 }, (table) => ({
   eventIdx: index("idx_ec_settings_event_id").on(table.eventId),
 }));

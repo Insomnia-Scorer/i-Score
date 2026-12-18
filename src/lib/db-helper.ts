@@ -122,6 +122,9 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
   event_carpools: [
     { name: "return_riders_json", ddl: "ALTER TABLE event_carpools ADD COLUMN return_riders_json text" },
   ],
+  event_carpool_settings: [
+    { name: "route_config_json", ddl: "ALTER TABLE event_carpool_settings ADD COLUMN route_config_json text" },
+  ],
   team_rules: [
     { name: "is_important", ddl: "ALTER TABLE team_rules ADD COLUMN is_important integer DEFAULT 0" },
     { name: "image_url", ddl: "ALTER TABLE team_rules ADD COLUMN image_url text" },

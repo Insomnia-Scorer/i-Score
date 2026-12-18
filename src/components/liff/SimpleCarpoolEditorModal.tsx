@@ -6,6 +6,12 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { toast } from "sonner";
 import { invalidateLiffApiCache } from "@/lib/liff/api-cache";
+import { CarpoolRouteEditorFields } from "@/components/liff/CarpoolRouteEditorFields";
+import {
+  createEmptyCarpoolRouteConfig,
+  sanitizeCarpoolRouteConfig,
+  type CarpoolRouteConfig,
+} from "@/lib/liff/carpool-route";
 import {
   LiffSelect,
   type LiffSelectBadgeTone,
@@ -38,7 +44,6 @@ import {
   ExternalLink,
   Layers,
   Loader2,
-  MapPin,
   Minus,
   Package,
   Plus,
@@ -141,6 +146,9 @@ export function SimpleCarpoolEditorModal({
   const [newEventTime, setNewEventTime] = useState<string>("08:00");
   const [destinationInput, setDestinationInput] = useState<string>("");
   const [notesInput, setNotesInput] = useState<string>("");
+  const [routeConfig, setRouteConfig] = useState<CarpoolRouteConfig>(
+    createEmptyCarpoolRouteConfig
+  );
 
   // 号車リスト
   const [draftCars, setDraftCars] = useState<DraftCarSlot[]>([]);
@@ -176,6 +184,10 @@ export function SimpleCarpoolEditorModal({
         setNewEventTime("08:00");
         setDestinationInput(data.venues[0]?.name || "");
         setNotesInput("");
+        setRouteConfig({
+          ...createEmptyCarpoolRouteConfig(),
+          departureLocation: data.homeGround || "",
+        });
         setDraftCars(
           withAutoDefaultEquipments(
             [
@@ -205,6 +217,15 @@ export function SimpleCarpoolEditorModal({
       const evMeta = data.events.find((e) => e.id === data.selectedEventId);
       setDestinationInput(evMeta?.location || "");
       setNotesInput(evMeta?.notes || "");
+      const nextRoute = sanitizeCarpoolRouteConfig(data.routeConfig);
+      if (
+        !data.hasSavedRouteConfig &&
+        !nextRoute.departureLocation &&
+        data.suggestedDepartureLocation
+      ) {
+        nextRoute.departureLocation = data.suggestedDepartureLocation;
+      }
+      setRouteConfig(nextRoute);
 
       if (data.existingCars.length > 0) {
         setDraftCars(
@@ -347,6 +368,10 @@ export function SimpleCarpoolEditorModal({
         setNewEventTime("08:00");
         setDestinationInput("");
         setNotesInput("");
+        setRouteConfig({
+          ...createEmptyCarpoolRouteConfig(),
+          departureLocation: ctx?.homeGround || "",
+        });
         const firstDriver = ctx?.drivers[0] || null;
         const firstCar = firstDriver?.cars[0] || null;
         setDraftCars(
@@ -377,7 +402,7 @@ export function SimpleCarpoolEditorModal({
       }
       void loadContext(nextEventId);
     },
-    [ctx?.drivers, ctx?.teamEquipments, loadContext]
+    [ctx?.drivers, ctx?.teamEquipments, ctx?.homeGround, loadContext]
   );
 
   // ==========================================
@@ -1225,6 +1250,7 @@ export function SimpleCarpoolEditorModal({
 
     setIsSaving(true);
     try {
+      const sanitizedRoute = sanitizeCarpoolRouteConfig(routeConfig);
       const payload: SimpleCarpoolSavePayload = {
         teamId: teamId || "demo-team",
         eventId: selectedEventId || "__new__",
@@ -1234,7 +1260,7 @@ export function SimpleCarpoolEditorModal({
                 title: newEventTitle.trim(),
                 date: newEventDate,
                 gatherTime: newEventTime,
-                destination: destinationInput.trim() || "グラウンド",
+                destination: destinationInput.trim(),
                 notes: notesInput.trim(),
               }
             : undefined,
@@ -1245,6 +1271,7 @@ export function SimpleCarpoolEditorModal({
                 notes: notesInput,
               }
             : undefined,
+        routeConfig: sanitizedRoute,
         cars: draftCars.map((slot) => ({
           id: slot.existingCarpoolId,
           driverMemberId: slot.driverMemberId,
@@ -1282,6 +1309,13 @@ export function SimpleCarpoolEditorModal({
       }
 
       invalidateLiffApiCache("/api/liff/carpool", { clearLastKnownGood: true });
+      invalidateLiffApiCache("/api/liff/carpool-convoy", {
+        clearLastKnownGood: true,
+      });
+      invalidateLiffApiCache("/api/liff/match-ops-context", {
+        clearLastKnownGood: true,
+      });
+      invalidateLiffApiCache("/api/liff/matches", { clearLastKnownGood: true });
       invalidateLiffApiCache();
       toast.success(
         `配車表（${json.savedCount ?? draftCars.length}台）を保存しました！`
@@ -1299,6 +1333,7 @@ export function SimpleCarpoolEditorModal({
     newEventTime,
     destinationInput,
     notesInput,
+    routeConfig,
     draftCars,
     teamId,
     onSaved,
@@ -1353,11 +1388,11 @@ export function SimpleCarpoolEditorModal({
             </div>
           ) : (
             <>
-              {/* ==================== 1. 対象予定 ＆ 目的地設定カード ==================== */}
+              {/* ==================== 1. 対象予定 ＆ 出発地・ルート設定カード ==================== */}
               <section className="rounded-2xl border border-border bg-card shadow-2xs overflow-hidden">
                 <div className="px-3.5 py-2 bg-[#0f172a] text-white border-b-[3px] border-teal-500 flex items-center justify-between">
                   <span className="text-xs font-black">
-                    1. 対象の予定・目的地グラウンド
+                    1. 対象の予定・出発地・ルート設定
                   </span>
                   {ctx && ctx.events.length > 0 && (
                     <button
@@ -1460,38 +1495,21 @@ export function SimpleCarpoolEditorModal({
                     </div>
                   )}
 
-                  {/* 目的地グラウンド（隊列マップの🏁ピンと連動） */}
-                  <div className="space-y-1.5">
-                    <label className="flex items-center gap-1 text-[11px] font-black text-muted-foreground">
-                      <MapPin className="w-3.5 h-3.5 text-teal-600" />
-                      <span>目的地（球場・グラウンド名）</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={destinationInput}
-                      onChange={(e) => setDestinationInput(e.target.value)}
-                      placeholder="例: 〇〇市民球場"
-                      className="w-full h-9 px-3 rounded-xl border border-border bg-background text-foreground text-xs font-bold"
-                    />
-                    {ctx && ctx.venues.length > 0 && (
-                      <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-                        {ctx.venues.slice(0, 8).map((v) => (
-                          <button
-                            key={v.id}
-                            type="button"
-                            onClick={() => setDestinationInput(v.name)}
-                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 cursor-pointer ${
-                              destinationInput === v.name
-                                ? "bg-teal-600 text-white border-teal-600 font-black"
-                                : "bg-muted text-foreground border-border hover:bg-muted/80"
-                            }`}
-                          >
-                            {v.name}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  {/* 出発地・経由地・目的地・復路ルート設定（隊列マップと完全連動） */}
+                  <CarpoolRouteEditorFields
+                    routeConfig={routeConfig}
+                    onChangeRouteConfig={setRouteConfig}
+                    destination={destinationInput}
+                    onChangeDestination={setDestinationInput}
+                    homeGround={ctx?.homeGround || ""}
+                    venues={ctx?.venues || []}
+                    defaultTimeLabel={
+                      selectedEventId === "__new__"
+                        ? newEventTime
+                        : ctx?.events.find((e) => e.id === selectedEventId)
+                            ?.timeLabel || ""
+                    }
+                  />
 
                   {/* 配車連絡メモ */}
                   <div className="space-y-1">

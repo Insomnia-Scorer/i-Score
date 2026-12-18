@@ -20,6 +20,13 @@ import {
   CarpoolConvoyLiveMap,
   type ConvoyCarItem,
 } from "@/components/liff/CarpoolConvoyLiveMap";
+import type { SavedCarpoolRouteResult } from "@/components/liff/CarpoolRouteEditorModal";
+import { openExternalUrlInDefaultBrowser } from "@/lib/liff/external-link";
+import {
+  buildGoogleMapsRouteUrl,
+  resolveActiveDirectionRoute,
+  type CarpoolRouteConfig,
+} from "@/lib/liff/carpool-route";
 import type { ConvoyAvailableEventOption } from "@/types/carpool-convoy";
 import {
   AlertCircle,
@@ -28,14 +35,17 @@ import {
   Car,
   Check,
   Clock,
+  Flag,
   Fuel,
   Loader2,
   MapPin,
+  Navigation,
   Package,
   Pencil,
   Plus,
   Radio,
   RefreshCw,
+  Route,
   Send,
   Sparkles,
   X,
@@ -45,6 +55,14 @@ const SimpleCarpoolEditorModal = dynamic(
   () =>
     import("@/components/liff/SimpleCarpoolEditorModal").then(
       (m) => m.SimpleCarpoolEditorModal
+    ),
+  { ssr: false }
+);
+
+const CarpoolRouteEditorModal = dynamic(
+  () =>
+    import("@/components/liff/CarpoolRouteEditorModal").then(
+      (m) => m.CarpoolRouteEditorModal
     ),
   { ssr: false }
 );
@@ -139,6 +157,8 @@ interface CarpoolData {
   destination: string;
   costShare: string;
   notes: string;
+  hasSavedRouteConfig?: boolean;
+  routeConfig?: CarpoolRouteConfig;
   availableEvents?: ConvoyAvailableEventOption[];
   cars: CarAssignment[];
 }
@@ -178,6 +198,8 @@ function LiffCarpoolContent() {
   const [loadError, setLoadError] = useState<boolean>(false);
   const [isTestConvoyMode, setIsTestConvoyMode] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
+  const [isRouteEditorOpen, setIsRouteEditorOpen] = useState(false);
+  const [routeRevision, setRouteRevision] = useState(0);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [updatingEquipIds, setUpdatingEquipIds] = useState<
     Record<string, boolean>
@@ -193,6 +215,7 @@ function LiffCarpoolContent() {
   useEffect(() => {
     setIsTestConvoyMode(false);
     setIsEditorOpen(false);
+    setIsRouteEditorOpen(false);
     setIsShareModalOpen(false);
 
     if (prevTeamIdRef.current === currentTeam?.id) return;
@@ -437,6 +460,35 @@ function LiffCarpoolContent() {
   }));
   const availableEvents = carpoolInfo?.availableEvents || [];
 
+  const activeRoute = React.useMemo(
+    () =>
+      resolveActiveDirectionRoute({
+        direction,
+        departureLocation: carpoolInfo?.gatherLocation || "",
+        destination: carpoolInfo?.destination || "",
+        gatherTime: carpoolInfo?.gatherTime || "",
+        routeConfig: carpoolInfo?.routeConfig,
+      }),
+    [
+      direction,
+      carpoolInfo?.gatherLocation,
+      carpoolInfo?.destination,
+      carpoolInfo?.gatherTime,
+      carpoolInfo?.routeConfig,
+    ]
+  );
+
+  const fullRouteMapUrl = React.useMemo(
+    () =>
+      buildGoogleMapsRouteUrl({
+        origin: activeRoute.originLabel,
+        destination: activeRoute.destinationLabel,
+        waypoints: activeRoute.waypoints.map((w) => w.name),
+        fromCurrentLocation: false,
+      }),
+    [activeRoute]
+  );
+
   return (
     <div className="flex flex-col flex-1">
       <LiffHeader />
@@ -482,9 +534,18 @@ function LiffCarpoolContent() {
             title: `【配車表】${carpoolInfo?.date || ""} ${
               carpoolInfo?.eventTitle || ""
             }`,
-            text: `集合: ${carpoolInfo?.gatherTime || ""} @ ${
-              carpoolInfo?.gatherLocation || ""
-            }\n乗車人数: 計${totalPassengers}名`,
+            text: [
+              carpoolInfo?.gatherTime ? `時間: ${carpoolInfo.gatherTime}` : "",
+              carpoolInfo?.gatherLocation
+                ? `出発: ${carpoolInfo.gatherLocation}`
+                : "",
+              carpoolInfo?.destination
+                ? `目的地: ${carpoolInfo.destination}`
+                : "",
+              `乗車人数: 計${totalPassengers}名`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
           }}
         />
 
@@ -760,29 +821,49 @@ function LiffCarpoolContent() {
               <div className="p-4 pt-3 space-y-2.5 text-xs font-bold">
                 {/* 行き／帰り連動の進行ルートコールアウト */}
                 <div
-                  className={`p-3 rounded-xl bg-muted border border-border border-l-4 space-y-2 ${
+                  className={`p-3 rounded-xl bg-muted border border-border border-l-4 space-y-2.5 ${
                     direction === "outbound"
                       ? "border-l-teal-600"
                       : "border-l-amber-500"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/80">
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-black ${
-                        direction === "outbound"
-                          ? "bg-teal-600 text-white"
-                          : "bg-amber-500 text-slate-950"
-                      }`}
-                    >
-                      <span>
-                        {direction === "outbound"
-                          ? "集合場所 ➔ 目的地"
-                          : "目的地 ➔ 解散・集合場所"}
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/80 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-black ${
+                          direction === "outbound"
+                            ? "bg-teal-600 text-white"
+                            : "bg-amber-500 text-slate-950"
+                        }`}
+                      >
+                        <span>
+                          {direction === "outbound"
+                            ? "集合場所 ➔ 目的地"
+                            : "目的地 ➔ 解散・集合場所"}
+                        </span>
                       </span>
-                    </span>
-                    <span className="text-[10.5px] font-bold text-muted-foreground">
-                      {direction === "outbound" ? "往路ルート" : "復路ルート"}
-                    </span>
+                      {activeRoute.waypoints.length > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-900 dark:text-amber-300 border border-amber-500/35 text-[10px] font-black">
+                          経由{activeRoute.waypoints.length}件
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10.5px] font-bold text-muted-foreground">
+                        {direction === "outbound" ? "往路ルート" : "復路ルート"}
+                      </span>
+                      {effectiveCanEditCarpool && (
+                        <button
+                          type="button"
+                          onClick={() => setIsRouteEditorOpen(true)}
+                          className="h-6 px-2 rounded-md bg-card hover:bg-card/80 text-teal-700 dark:text-teal-300 border border-border text-[10.5px] font-black inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>ルート編集</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-start gap-2">
@@ -791,76 +872,179 @@ function LiffCarpoolContent() {
                       <span className="text-[10px] text-muted-foreground block font-bold">
                         {direction === "outbound"
                           ? "集合・出発時間"
-                          : "集合・出発時間（往路基準）"}
+                          : activeRoute.isTimeFallbackToOutbound
+                          ? "集合・出発時間（往路基準）"
+                          : "復路の出発目安"}
                       </span>
                       <span className="text-foreground font-black text-sm tabular-nums">
-                        {carpoolInfo.gatherTime}
+                        {activeRoute.timeLabel || "未設定"}
                       </span>
                     </div>
                   </div>
 
-                  {direction === "outbound" ? (
-                    <>
-                      <div className="flex items-start gap-2">
-                        <MapPin className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="text-[10px] text-teal-700 dark:text-teal-300 block font-black">
-                            出発：集合場所
-                          </span>
+                  <div className="space-y-2">
+                    {/* 出発ノード */}
+                    <div className="flex items-start gap-2">
+                      <MapPin
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          direction === "outbound"
+                            ? "text-teal-600 dark:text-teal-400"
+                            : "text-amber-600 dark:text-amber-400"
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <span
+                          className={`text-[10px] block font-black ${
+                            direction === "outbound"
+                              ? "text-teal-700 dark:text-teal-300"
+                              : "text-amber-800 dark:text-amber-300"
+                          }`}
+                        >
+                          {direction === "outbound"
+                            ? "出発：集合場所"
+                            : "出発：目的地（球場）"}
+                        </span>
+                        {activeRoute.originLabel ? (
                           <span className="text-foreground font-black">
-                            {carpoolInfo.gatherLocation}
+                            {activeRoute.originLabel}
                           </span>
-                        </div>
+                        ) : (
+                          <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                            <span className="text-muted-foreground font-bold">
+                              {direction === "outbound"
+                                ? "出発地が未設定です（現地集合など）"
+                                : "出発地（目的地）が未設定です"}
+                            </span>
+                            {effectiveCanEditCarpool &&
+                              direction === "outbound" && (
+                                <button
+                                  type="button"
+                                  onClick={() => setIsRouteEditorOpen(true)}
+                                  className="px-2 py-0.5 rounded-md bg-teal-600 hover:bg-teal-700 text-white text-[10.5px] font-black cursor-pointer"
+                                >
+                                  出発地を設定
+                                </button>
+                              )}
+                          </div>
+                        )}
                       </div>
+                    </div>
 
-                      <div className="flex items-center gap-1.5 pl-1 text-[11px] font-black text-teal-700 dark:text-teal-300">
+                    {/* 経由地ノード */}
+                    {activeRoute.waypoints.length > 0 ? (
+                      <div
+                        className={`ml-2 pl-3 border-l-2 space-y-1.5 py-0.5 ${
+                          direction === "outbound"
+                            ? "border-teal-600/40"
+                            : "border-amber-500/40"
+                        }`}
+                      >
+                        {activeRoute.waypoints.map((wp, wpIdx) => (
+                          <div
+                            key={`${wp.id}-${wpIdx}`}
+                            className="flex items-start gap-1.5 text-xs"
+                          >
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-black shrink-0 tabular-nums mt-0.5">
+                              経由{wpIdx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-black text-foreground">
+                                  {wp.name}
+                                </span>
+                                {wp.time && (
+                                  <span className="px-1.5 py-0.5 rounded bg-card border border-border text-[10px] font-black text-muted-foreground tabular-nums">
+                                    {wp.time}
+                                  </span>
+                                )}
+                              </div>
+                              {wp.note && (
+                                <span className="block text-[11px] font-bold text-muted-foreground">
+                                  {wp.note}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div
+                        className={`flex items-center gap-1.5 pl-1 text-[11px] font-black ${
+                          direction === "outbound"
+                            ? "text-teal-700 dark:text-teal-300"
+                            : "text-amber-700 dark:text-amber-300"
+                        }`}
+                      >
                         <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-                        <span>移動（行き便）</span>
+                        <span>
+                          {direction === "outbound"
+                            ? "移動（行き便）"
+                            : "帰路（帰り便）"}
+                        </span>
                       </div>
+                    )}
 
-                      <div className="flex items-start gap-2">
-                        <MapPin className="w-4 h-4 text-primary shrink-0 mt-0.5" />
-                        <div>
-                          <span className="text-[10px] text-primary block font-black">
-                            到着：目的地（球場）
-                          </span>
-                          <span className="text-foreground font-black">
-                            {carpoolInfo.destination}
-                          </span>
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="flex items-start gap-2">
-                        <MapPin className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="text-[10px] text-amber-800 dark:text-amber-300 block font-black">
-                            出発：目的地（球場）
-                          </span>
-                          <span className="text-foreground font-black">
-                            {carpoolInfo.destination}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 pl-1 text-[11px] font-black text-amber-700 dark:text-amber-300">
-                        <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-                        <span>帰路（帰り便）</span>
-                      </div>
-
-                      <div className="flex items-start gap-2">
+                    {/* 到着ノード */}
+                    <div className="flex items-start gap-2">
+                      {direction === "outbound" ? (
+                        <Flag className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+                      ) : (
                         <MapPin className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="text-[10px] text-teal-700 dark:text-teal-300 block font-black">
-                            到着：解散・集合場所
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`text-[10px] font-black ${
+                              direction === "outbound"
+                                ? "text-primary"
+                                : "text-teal-700 dark:text-teal-300"
+                            }`}
+                          >
+                            {direction === "outbound"
+                              ? "到着：目的地（球場）"
+                              : "到着：解散・集合場所"}
                           </span>
-                          <span className="text-foreground font-black">
-                            {carpoolInfo.gatherLocation}
-                          </span>
+                          {direction === "return" &&
+                            activeRoute.isReturnCustom &&
+                            Boolean(
+                              carpoolInfo.routeConfig?.returnDestination?.trim()
+                            ) && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-900 dark:text-amber-300 text-[9.5px] font-black">
+                                個別設定
+                              </span>
+                            )}
                         </div>
+                        {activeRoute.destinationLabel ? (
+                          <span className="text-foreground font-black">
+                            {activeRoute.destinationLabel}
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground font-bold">
+                            {direction === "outbound"
+                              ? "目的地が未設定です"
+                              : "解散場所が未設定です"}
+                          </span>
+                        )}
                       </div>
-                    </>
+                    </div>
+                  </div>
+
+                  {activeRoute.routeMemo && (
+                    <div className="p-2 rounded-lg bg-card border border-border flex items-start gap-1.5 text-[11px] font-bold text-foreground">
+                      <Route className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+                      <span>{activeRoute.routeMemo}</span>
+                    </div>
+                  )}
+
+                  {fullRouteMapUrl && (
+                    <button
+                      type="button"
+                      onClick={() => openExternalUrlInDefaultBrowser(fullRouteMapUrl)}
+                      className="w-full h-9 px-3 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-2xs active:scale-98 transition-all cursor-pointer"
+                    >
+                      <Navigation className="w-3.5 h-3.5 shrink-0" />
+                      <span>Googleマップでルートを確認</span>
+                    </button>
                   )}
                 </div>
 
@@ -951,7 +1135,16 @@ function LiffCarpoolContent() {
               eventId={effectiveEventId}
               direction={direction}
               destinationText={carpoolInfo.destination}
-              gatherLocationText={carpoolInfo.gatherLocation}
+              gatherLocationText={
+                direction === "return"
+                  ? activeRoute.destinationLabel
+                  : carpoolInfo.gatherLocation
+              }
+              waypoints={activeRoute.waypoints}
+              routeMemo={activeRoute.routeMemo}
+              routeRevision={routeRevision}
+              canEditRoute={effectiveCanEditCarpool}
+              onOpenRouteEditor={() => setIsRouteEditorOpen(true)}
               cars={convoyCars}
               userId={profile?.userId}
               userName={profile?.displayName}
@@ -1307,11 +1500,51 @@ function LiffCarpoolContent() {
           onSaved={(savedEventId) => {
             setIsEditorOpen(false);
             setIsTestConvoyMode(false);
+            setRouteRevision((n) => n + 1);
             const nextUrl = savedEventId
               ? `/liff/carpool?eventId=${encodeURIComponent(savedEventId)}`
               : "/liff/carpool";
             router.replace(nextUrl);
             void loadCarpool(savedEventId || "", true);
+          }}
+        />
+      )}
+
+      {/* ルート編集モーダル（出発地・集合時間・経由地・目的地・帰り便・ルートメモ） */}
+      {effectiveCanEditCarpool && isRouteEditorOpen && (
+        <CarpoolRouteEditorModal
+          isOpen={isRouteEditorOpen}
+          teamId={currentTeam?.id || "demo-team"}
+          eventId={effectiveEventId || carpoolInfo?.eventId || ""}
+          initialDestination={carpoolInfo?.destination || ""}
+          initialGatherLocation={carpoolInfo?.gatherLocation || ""}
+          initialNotes={carpoolInfo?.notes || ""}
+          initialRouteConfig={carpoolInfo?.routeConfig}
+          onClose={() => setIsRouteEditorOpen(false)}
+          onSaved={(result) => {
+            setIsRouteEditorOpen(false);
+            setRouteRevision((n) => n + 1);
+            if (result.isDemo || isDemo || isDemoMode) {
+              setCarpoolInfo((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      destination: result.destination,
+                      notes: result.notes,
+                      gatherLocation: result.routeConfig.departureLocation,
+                      gatherTime:
+                        result.routeConfig.gatherTimeText.trim() ||
+                        prev.gatherTime,
+                      routeConfig: result.routeConfig,
+                    }
+                  : prev
+              );
+            } else {
+              void loadCarpool(
+                result.eventId || effectiveEventId || "",
+                true
+              );
+            }
           }}
         />
       )}

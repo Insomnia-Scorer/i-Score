@@ -48,6 +48,8 @@ export interface ConvoySnapshotResponse {
   myDisplayName: string | null;
   destination: ConvoyTargetLocationInfo | null;
   gatherPoint: ConvoyTargetLocationInfo | null;
+  waypoints?: ConvoyTargetLocationInfo[];
+  routeMemo?: string | null;
   states: Record<string, ConvoyVehicleLiveState>;
 }
 

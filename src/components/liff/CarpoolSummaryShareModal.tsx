@@ -22,6 +22,7 @@ import {
   buildShareableLiffPageUrl,
   sharePlainTextViaLine,
 } from "@/lib/liff/liff-client";
+import type { CarpoolRouteConfig } from "@/lib/liff/carpool-route";
 
 export interface CarpoolShareEquipmentItem {
   eventEquipmentId: string;
@@ -61,6 +62,7 @@ export interface CarpoolSummaryShareData {
   destination: string;
   costShare?: string;
   notes?: string;
+  routeConfig?: CarpoolRouteConfig;
   cars: CarpoolShareCarItem[];
 }
 
@@ -112,10 +114,40 @@ function formatCarpoolSummaryText(params: {
     lines.push(`📅 日時：${dateTimeLine}`);
   }
   if (carpool.gatherLocation.trim()) {
-    lines.push(`📍 集合場所：${carpool.gatherLocation.trim()}`);
+    lines.push(`📍 出発・集合場所：${carpool.gatherLocation.trim()}`);
+  }
+  const outboundWaypoints = carpool.routeConfig?.outboundWaypoints || [];
+  if (outboundWaypoints.length > 0) {
+    const stopsText = outboundWaypoints
+      .map((wp) => {
+        const meta = [wp.time, wp.note].filter(Boolean).join("・");
+        return meta ? `${wp.name}（${meta}）` : wp.name;
+      })
+      .join(" ➔ ");
+    lines.push(`🔀 経由地：${stopsText}`);
   }
   if (carpool.destination.trim()) {
     lines.push(`🏟️ 目的地：${carpool.destination.trim()}`);
+  }
+  const routeMemo = carpool.routeConfig?.routeMemo?.trim() || "";
+  if (routeMemo) {
+    lines.push(`🗺️ ルートメモ：${routeMemo}`);
+  }
+  if (carpool.routeConfig?.hasReturnRouteOverride) {
+    const retDest = carpool.routeConfig.returnDestination.trim();
+    const retTime = carpool.routeConfig.returnDepartureTimeText.trim();
+    const retWaypoints = carpool.routeConfig.returnWaypoints || [];
+    if (retDest || retTime || retWaypoints.length > 0) {
+      const retParts: string[] = [];
+      if (retTime) retParts.push(retTime);
+      if (retWaypoints.length > 0) {
+        retParts.push(`経由: ${retWaypoints.map((w) => w.name).join(" ➔ ")}`);
+      }
+      if (retDest) {
+        retParts.push(`解散: ${retDest}`);
+      }
+      lines.push(`↩️ 帰り便ルート：${retParts.join(" / ")}`);
+    }
   }
   const cleanCost = (carpool.costShare || "").trim();
   if (cleanCost) {
@@ -248,7 +280,11 @@ export function CarpoolSummaryShareModal({
       initializedKeyRef.current = null;
       return;
     }
-    const sessionKey = `${teamId || ""}:${carpool.eventId || ""}:${carpool.eventTitle}:${carpool.cars.length}`;
+    const sessionKey = `${teamId || ""}:${carpool.eventId || ""}:${
+      carpool.eventTitle
+    }:${carpool.cars.length}:${carpool.gatherLocation}:${
+      carpool.destination
+    }:${carpool.gatherTime}:${JSON.stringify(carpool.routeConfig || null)}`;
     if (initializedKeyRef.current === sessionKey) {
       return;
     }

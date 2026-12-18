@@ -530,7 +530,8 @@ app.get('/events/:eventId', async (c) => {
         distanceKm: 0,
         gasolinePrice: 170,
         splitMethod: "by_team" as const,
-        noParentChild: true
+        noParentChild: true,
+        routeConfigJson: null,
       };
     }
 
@@ -683,7 +684,13 @@ app.post('/events/:eventId/save', async (c) => {
       return c.json({ success: false, error: "settings が必要です。" }, 400);
     }
 
-    // 1. 設定の保存 (eventCarpoolSettings) - 一度削除してから挿入
+    // 1. 設定の保存 (eventCarpoolSettings) - 既存のルート設定を保持しつつ更新
+    const existingSetting = await db
+      .select({ routeConfigJson: eventCarpoolSettings.routeConfigJson })
+      .from(eventCarpoolSettings)
+      .where(eq(eventCarpoolSettings.eventId, eventId))
+      .get();
+
     await db.delete(eventCarpoolSettings)
       .where(eq(eventCarpoolSettings.eventId, eventId));
 
@@ -695,7 +702,8 @@ app.post('/events/:eventId/save', async (c) => {
         distanceKm: Number(settings.distanceKm) || 0,
         gasolinePrice: Number(settings.gasolinePrice) || 170,
         splitMethod: settings.splitMethod || 'by_team',
-        noParentChild: !!settings.noParentChild
+        noParentChild: !!settings.noParentChild,
+        routeConfigJson: existingSetting?.routeConfigJson ?? null,
       });
 
     // 2. 既存のこのイベントの配車枠 (および同乗者) を一括削除

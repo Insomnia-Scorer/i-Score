@@ -13,6 +13,11 @@ import {
 import { buildTeamSubqueryTenantWhere } from "@/lib/tenant-scope";
 import { parseMatchDayOpsJson } from "@/lib/liff/match-day-ops";
 import {
+  parseCarpoolRouteConfig,
+  resolveActiveDirectionRoute,
+  resolveEffectiveDepartureLocation,
+} from "@/lib/liff/carpool-route";
+import {
   expandGoogleMapsShortUrl,
   extractDirectionsTargetFromUrl,
   extractLatLngFromGoogleMapsUrl,
@@ -40,6 +45,7 @@ const {
   venues,
   eventCarpools,
   eventCarpoolRiders,
+  eventCarpoolSettings,
   carpoolLiveLocations,
   parentChildRelations,
 } = schema;
@@ -380,6 +386,8 @@ function buildDemoSnapshot(
     myDisplayName: "鈴木 パパ",
     destination: toPt,
     gatherPoint: fromPt,
+    waypoints: [],
+    routeMemo: null,
     states,
   };
 }
@@ -554,6 +562,8 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
         myDisplayName,
         destination: null,
         gatherPoint: null,
+        waypoints: [],
+        routeMemo: null,
         states: {},
       };
       return c.json(emptyRes);
@@ -639,6 +649,8 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
         myDisplayName,
         destination,
         gatherPoint,
+        waypoints: [],
+        routeMemo: null,
         states,
       };
       return c.json(testResponse);
@@ -650,36 +662,45 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
 
     const eventDateKey = toJstDateKey(new Date(targetEvent.startAt));
 
-    const [carpoolsList, liveRows, sameDayMatches] = await Promise.all([
-      db
-        .select({
-          id: eventCarpools.id,
-          driverId: eventCarpools.driverId,
-        })
-        .from(eventCarpools)
-        .where(eq(eventCarpools.eventId, targetEvent.id))
-        .all(),
-      db
-        .select()
-        .from(carpoolLiveLocations)
-        .where(
-          and(
-            eq(carpoolLiveLocations.eventId, targetEvent.id),
-            eq(carpoolLiveLocations.direction, direction)
+    const [carpoolsList, liveRows, sameDayMatches, settingsRow] =
+      await Promise.all([
+        db
+          .select({
+            id: eventCarpools.id,
+            driverId: eventCarpools.driverId,
+          })
+          .from(eventCarpools)
+          .where(eq(eventCarpools.eventId, targetEvent.id))
+          .all(),
+        db
+          .select()
+          .from(carpoolLiveLocations)
+          .where(
+            and(
+              eq(carpoolLiveLocations.eventId, targetEvent.id),
+              eq(carpoolLiveLocations.direction, direction)
+            )
           )
-        )
-        .all(),
-      db
-        .select({
-          id: matches.id,
-          venueId: matches.venueId,
-          matchDayOps: matches.matchDayOps,
-        })
-        .from(matches)
-        .where(and(eq(matches.teamId, teamId), eq(matches.date, eventDateKey)))
-        .all()
-        .catch(() => []),
-    ]);
+          .all(),
+        db
+          .select({
+            id: matches.id,
+            venueId: matches.venueId,
+            matchDayOps: matches.matchDayOps,
+          })
+          .from(matches)
+          .where(and(eq(matches.teamId, teamId), eq(matches.date, eventDateKey)))
+          .all()
+          .catch(() => []),
+        db
+          .select({
+            routeConfigJson: eventCarpoolSettings.routeConfigJson,
+          })
+          .from(eventCarpoolSettings)
+          .where(eq(eventCarpoolSettings.eventId, targetEvent.id))
+          .get()
+          .catch(() => null),
+      ]);
 
     const carpoolIds = carpoolsList.map((cp) => cp.id);
     const riderRows =
@@ -727,7 +748,7 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
       }
     }
 
-    // 球場・集合場所の位置解決（同日試合の venueId または名称一致）
+    // 球場・出発地・経由地の位置解決（ルート設定JSON > 同日試合の venueId/matchDayOps > 球場マスタ名称一致）
     const primaryMatch = sameDayMatches[0] || null;
     const matchOps = primaryMatch
       ? parseMatchDayOpsJson(primaryMatch.matchDayOps)
@@ -757,25 +778,74 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
         ? allVenues.find((v) => v.id === primaryMatch.venueId) || null
         : null) || findVenueByName(targetEvent.location);
 
-    const rawGatherPlace =
-      matchOps?.gatherPlace?.trim() ||
-      teamRow.homeGround?.trim() ||
-      targetEvent.location?.trim() ||
-      "集合場所";
-    const gatherVenue = findVenueByName(rawGatherPlace);
+    const parsedRoute = parseCarpoolRouteConfig(settingsRow?.routeConfigJson);
+    const outboundDeparture = resolveEffectiveDepartureLocation({
+      parsedConfig: parsedRoute.config,
+      isExplicit: parsedRoute.isExplicit,
+      matchOpsGatherPlace: matchOps?.gatherPlace,
+      teamHomeGround: teamRow.homeGround,
+    });
+    const outboundDestinationName = (
+      targetEvent.location ||
+      stadiumVenue?.name ||
+      ""
+    ).trim();
 
-    const [stadiumTarget, gatherTarget] = await Promise.all([
-      resolveTargetLocationFromVenueOrText(
-        targetEvent.location || stadiumVenue?.name || "球場",
-        stadiumVenue
+    const activeRoute = resolveActiveDirectionRoute({
+      direction,
+      departureLocation: outboundDeparture,
+      destination: outboundDestinationName,
+      gatherTime: "",
+      routeConfig: parsedRoute.config,
+    });
+
+    const resolveVenueForStopName = (
+      stopName: string,
+      isPrimaryStadiumStop: boolean
+    ) => {
+      const trimmed = stopName.trim();
+      if (!trimmed) return null;
+      if (isPrimaryStadiumStop && stadiumVenue) {
+        const evLocLower = (targetEvent.location || "").trim().toLowerCase();
+        if (
+          !evLocLower ||
+          trimmed.toLowerCase() === stadiumVenue.name.trim().toLowerCase() ||
+          (stadiumVenue.shortName &&
+            trimmed.toLowerCase() ===
+              stadiumVenue.shortName.trim().toLowerCase()) ||
+          trimmed.toLowerCase() === evLocLower
+        ) {
+          return stadiumVenue;
+        }
+      }
+      return findVenueByName(trimmed);
+    };
+
+    const [destination, gatherPoint, resolvedWaypoints] = await Promise.all([
+      activeRoute.destinationLabel
+        ? resolveTargetLocationFromVenueOrText(
+            activeRoute.destinationLabel,
+            resolveVenueForStopName(
+              activeRoute.destinationLabel,
+              direction === "outbound"
+            )
+          )
+        : Promise.resolve(null),
+      activeRoute.originLabel
+        ? resolveTargetLocationFromVenueOrText(
+            activeRoute.originLabel,
+            resolveVenueForStopName(
+              activeRoute.originLabel,
+              direction === "return"
+            )
+          )
+        : Promise.resolve(null),
+      Promise.all(
+        activeRoute.waypoints.map((wp) =>
+          resolveTargetLocationFromVenueOrText(wp.name, findVenueByName(wp.name))
+        )
       ),
-      resolveTargetLocationFromVenueOrText(rawGatherPlace, gatherVenue),
     ]);
-
-    const destination =
-      direction === "outbound" ? stadiumTarget : gatherTarget;
-    const gatherPoint =
-      direction === "outbound" ? gatherTarget : stadiumTarget;
 
     // 有効な位置状態のみ返却（6時間超は自動失効、共有OFFかつ未到着は座標を完全マスク）
     const validCarpoolIdSet = new Set(carpoolIds);
@@ -817,6 +887,8 @@ liffCarpoolConvoyRouter.get("/", async (c) => {
       myDisplayName,
       destination,
       gatherPoint,
+      waypoints: resolvedWaypoints,
+      routeMemo: activeRoute.routeMemo || null,
       states,
     };
 

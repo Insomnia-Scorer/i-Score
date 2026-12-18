@@ -74,6 +74,12 @@ import {
   type LiffMatchScheduleSyncInfo,
   type LiffMyMatchIdentity,
 } from "@/lib/liff/match-day-ops";
+import {
+  createEmptyCarpoolRouteConfig,
+  formatCarpoolJstDateAndTime,
+  parseCarpoolRouteConfig,
+  resolveEffectiveDepartureLocation,
+} from "@/lib/liff/carpool-route";
 import { aggregateTeamPlayerPositions } from "@/lib/liff/player-positions-and-growth";
 import {
   comparePlayersByConditionAndUniform,
@@ -727,27 +733,50 @@ async function buildScheduledMatchCarpoolSyncMap(
     eventIdChunks.push(targetEventIds.slice(i, i + 80));
   }
 
-  const carpoolChunkResults = await Promise.all(
-    eventIdChunks.map((chunk) =>
-      db
-        .select({
-          id: eventCarpools.id,
-          eventId: eventCarpools.eventId,
-          driverName: teamMembers.name,
-          capacity: eventCarpools.capacity,
-          carType: eventCarpools.carType,
-          carName: memberCars.name,
-          carColor: memberCars.color,
-          numberPlate: memberCars.numberPlate,
-        })
-        .from(eventCarpools)
-        .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
-        .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
-        .where(inArray(eventCarpools.eventId, chunk))
-        .all()
-    )
-  );
+  const [carpoolChunkResults, settingsChunkResults] = await Promise.all([
+    Promise.all(
+      eventIdChunks.map((chunk) =>
+        db
+          .select({
+            id: eventCarpools.id,
+            eventId: eventCarpools.eventId,
+            driverName: teamMembers.name,
+            capacity: eventCarpools.capacity,
+            carType: eventCarpools.carType,
+            carName: memberCars.name,
+            carColor: memberCars.color,
+            numberPlate: memberCars.numberPlate,
+          })
+          .from(eventCarpools)
+          .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
+          .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
+          .where(inArray(eventCarpools.eventId, chunk))
+          .all()
+      )
+    ),
+    Promise.all(
+      eventIdChunks.map((chunk) =>
+        db
+          .select({
+            eventId: eventCarpoolSettings.eventId,
+            routeConfigJson: eventCarpoolSettings.routeConfigJson,
+          })
+          .from(eventCarpoolSettings)
+          .where(inArray(eventCarpoolSettings.eventId, chunk))
+          .all()
+          .catch(() => [])
+      )
+    ),
+  ]);
   const allCarpools = carpoolChunkResults.flat();
+  const routeConfigByEventId = new Map<string, ReturnType<typeof parseCarpoolRouteConfig>>();
+  for (const sRow of settingsChunkResults.flat()) {
+    if (!sRow.eventId) continue;
+    routeConfigByEventId.set(
+      sRow.eventId,
+      parseCarpoolRouteConfig(sRow.routeConfigJson)
+    );
+  }
 
   const carpoolIds = allCarpools.map((c) => c.id);
   const carpoolIdChunks: string[][] = [];
@@ -835,14 +864,17 @@ async function buildScheduledMatchCarpoolSyncMap(
       targetEvent.startAt,
       matchedDateKeyByEventId.get(evId)
     );
+    const parsedRoute = routeConfigByEventId.get(evId);
+    const routeDeparture = parsedRoute?.config.departureLocation?.trim() || "";
+    const routeGatherTime = parsedRoute?.config.gatherTimeText?.trim() || "";
     syncByEventId.set(evId, {
       eventId: targetEvent.id,
       title: targetEvent.title,
       dutyGroup: targetEvent.dutyGroup || null,
       needsLunch: toBoolean(targetEvent.needsLunch, false),
       needsSnack: toBoolean(targetEvent.needsSnack, false),
-      gatherTime: gatherTimeRaw ? `${gatherTimeRaw}頃` : null,
-      gatherLocation: targetEvent.location || null,
+      gatherTime: routeGatherTime || (gatherTimeRaw ? `${gatherTimeRaw}頃` : null),
+      gatherLocation: routeDeparture || targetEvent.location || null,
       destination: targetEvent.location || null,
       cars,
     });
@@ -5713,6 +5745,12 @@ app.get("/carpool", async (c) => {
     destination: "多摩川緑地野球場 第1駐車場",
     costShare: "1家族あたり 約 600 円 (高速・ガソリン代割り勘)",
     notes: "※道具車はボールケース・テント・救急箱を積載します。\n※各自水筒と氷の準備をお願いします。",
+    hasSavedRouteConfig: true,
+    routeConfig: {
+      ...createEmptyCarpoolRouteConfig(),
+      departureLocation: "桜本小学校 正門前",
+      gatherTimeText: "07:45 集合 / 08:00 出発",
+    },
     availableEvents: [
       {
         eventId: "demo-event-carpool",
@@ -5868,11 +5906,7 @@ app.get("/carpool", async (c) => {
       .map((ev) => ({
         eventId: ev.id,
         title: ev.title,
-        dateLabel: new Date(ev.startAt).toLocaleDateString("ja-JP", {
-          month: "numeric",
-          day: "numeric",
-          weekday: "short",
-        }),
+        dateLabel: formatCarpoolJstDateAndTime(ev.startAt).shortDateLabel,
         carCount: carCountByEventId.get(ev.id) || 0,
       }));
 
@@ -5913,8 +5947,9 @@ app.get("/carpool", async (c) => {
       });
     }
 
-    // 配車枠とチーム基本情報（ホームグラウンド名等）を並列取得
-    const [carpoolsList, teamRow] = await Promise.all([
+    // 配車枠・チーム基本情報・ルート設定・同日試合を並列取得
+    const targetEventDateKey = toEventJstDateKey(targetEvent.startAt);
+    const [carpoolsList, teamRow, settingsRow, sameDayMatches] = await Promise.all([
       db
         .select({
           id: eventCarpools.id,
@@ -5937,10 +5972,42 @@ app.get("/carpool", async (c) => {
         .from(teams)
         .where(eq(teams.id, teamId))
         .get(),
+      db
+        .select({ routeConfigJson: eventCarpoolSettings.routeConfigJson })
+        .from(eventCarpoolSettings)
+        .where(eq(eventCarpoolSettings.eventId, targetEvent.id))
+        .get()
+        .catch(() => null),
+      targetEventDateKey
+        ? db
+            .select({ matchDayOps: matches.matchDayOps })
+            .from(matches)
+            .where(and(eq(matches.teamId, teamId), eq(matches.date, targetEventDateKey)))
+            .all()
+            .catch(() => [])
+        : Promise.resolve([]),
     ]);
 
-    const defaultGatherPlace =
-      teamRow?.homeGround?.trim() || targetEvent.location || "集合場所";
+    const parsedRoute = parseCarpoolRouteConfig(settingsRow?.routeConfigJson);
+    const jstParts = formatCarpoolJstDateAndTime(targetEvent.startAt);
+    let matchOpsGatherPlace = "";
+    for (const sm of sameDayMatches) {
+      const ops = parseMatchDayOpsJson(sm.matchDayOps);
+      const gp = ops?.gatherPlace?.trim();
+      if (gp) {
+        matchOpsGatherPlace = gp;
+        break;
+      }
+    }
+    const resolvedGatherLocation = resolveEffectiveDepartureLocation({
+      parsedConfig: parsedRoute.config,
+      isExplicit: parsedRoute.isExplicit,
+      matchOpsGatherPlace,
+      teamHomeGround: teamRow?.homeGround,
+    });
+    const resolvedGatherTime =
+      parsedRoute.config.gatherTimeText || jstParts.defaultGatherTimeLabel;
+    const resolvedDestination = (targetEvent.location || "").trim();
 
     if (carpoolsList.length === 0) {
       return c.json({
@@ -5949,12 +6016,14 @@ app.get("/carpool", async (c) => {
         carpool: {
           eventId: targetEvent.id,
           eventTitle: targetEvent.title,
-          date: new Date(targetEvent.startAt).toLocaleDateString("ja-JP", { year: "numeric", month: "long", day: "numeric", weekday: "short" }),
-          gatherTime: `${new Date(targetEvent.startAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })} 集合`,
-          gatherLocation: defaultGatherPlace,
-          destination: targetEvent.location || "グラウンド",
+          date: jstParts.dateLabel,
+          gatherTime: resolvedGatherTime,
+          gatherLocation: resolvedGatherLocation,
+          destination: resolvedDestination,
           costShare: "配車割り当て調整中",
           notes: targetEvent.description || "",
+          hasSavedRouteConfig: parsedRoute.isExplicit,
+          routeConfig: parsedRoute.config,
           availableEvents,
           cars: [],
         },
@@ -6184,12 +6253,14 @@ app.get("/carpool", async (c) => {
       carpool: {
         eventId: targetEvent.id,
         eventTitle: targetEvent.title,
-        date: new Date(targetEvent.startAt).toLocaleDateString("ja-JP", { year: "numeric", month: "long", day: "numeric", weekday: "short" }),
-        gatherTime: `${new Date(targetEvent.startAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })} 集合`,
-        gatherLocation: defaultGatherPlace,
-        destination: targetEvent.location || "グラウンド",
+        date: jstParts.dateLabel,
+        gatherTime: resolvedGatherTime,
+        gatherLocation: resolvedGatherLocation,
+        destination: resolvedDestination,
         costShare: "1家族あたり実費割り勘",
         notes: targetEvent.description || "",
+        hasSavedRouteConfig: parsedRoute.isExplicit,
+        routeConfig: parsedRoute.config,
         availableEvents,
         cars: carsWithPassengers,
       },
@@ -6442,21 +6513,29 @@ app.get("/match-ops-context", async (c) => {
 
     let scheduleSync: LiffMatchScheduleSyncInfo | null = null;
     if (targetEvent) {
-      const carpoolsList = await db
-        .select({
-          id: eventCarpools.id,
-          driverName: teamMembers.name,
-          capacity: eventCarpools.capacity,
-          carType: eventCarpools.carType,
-          carName: memberCars.name,
-          carColor: memberCars.color,
-          numberPlate: memberCars.numberPlate,
-        })
-        .from(eventCarpools)
-        .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
-        .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
-        .where(eq(eventCarpools.eventId, targetEvent.id))
-        .all();
+      const [carpoolsList, carpoolSettingsRow] = await Promise.all([
+        db
+          .select({
+            id: eventCarpools.id,
+            driverName: teamMembers.name,
+            capacity: eventCarpools.capacity,
+            carType: eventCarpools.carType,
+            carName: memberCars.name,
+            carColor: memberCars.color,
+            numberPlate: memberCars.numberPlate,
+          })
+          .from(eventCarpools)
+          .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
+          .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
+          .where(eq(eventCarpools.eventId, targetEvent.id))
+          .all(),
+        db
+          .select({ routeConfigJson: eventCarpoolSettings.routeConfigJson })
+          .from(eventCarpoolSettings)
+          .where(eq(eventCarpoolSettings.eventId, targetEvent.id))
+          .get()
+          .catch(() => null),
+      ]);
 
       const carpoolIds = carpoolsList.map((car) => car.id);
       const allRiders: Array<{
@@ -6518,14 +6597,17 @@ app.get("/match-ops-context", async (c) => {
       });
 
       const gatherTimeRaw = resolveEventDisplayStartTime(targetEvent.startAt, targetDateKey);
+      const parsedRoute = parseCarpoolRouteConfig(carpoolSettingsRow?.routeConfigJson);
+      const routeDeparture = parsedRoute.config.departureLocation.trim();
+      const routeGatherTime = parsedRoute.config.gatherTimeText.trim();
       scheduleSync = {
         eventId: targetEvent.id,
         title: targetEvent.title,
         dutyGroup: targetEvent.dutyGroup || null,
         needsLunch: toBoolean(targetEvent.needsLunch, false),
         needsSnack: toBoolean(targetEvent.needsSnack, false),
-        gatherTime: gatherTimeRaw ? `${gatherTimeRaw}頃` : null,
-        gatherLocation: targetEvent.location || null,
+        gatherTime: routeGatherTime || (gatherTimeRaw ? `${gatherTimeRaw}頃` : null),
+        gatherLocation: routeDeparture || targetEvent.location || null,
         destination: targetEvent.location || null,
         importantNotice: targetEvent.importantNotice || null,
         cars,

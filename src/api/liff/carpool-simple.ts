@@ -17,6 +17,14 @@ import {
   getTodayJstDateKey,
   resolveEffectivePlayerConditionOnDate,
 } from "@/lib/liff/player-condition";
+import {
+  createEmptyCarpoolRouteConfig,
+  parseCarpoolRouteConfig,
+  sanitizeCarpoolRouteConfig,
+  serializeCarpoolRouteConfig,
+  type CarpoolRouteConfig,
+} from "@/lib/liff/carpool-route";
+import { parseMatchDayOpsJson } from "@/lib/liff/match-day-ops";
 import { buildParentToChildrenMap } from "@/lib/liff/group-attendance";
 import { loadTeamPlayerConditionPeriodsMap } from "@/lib/player-roster-cleanup";
 import { resolveCallerTeamAccess } from "@/lib/team-access";
@@ -31,6 +39,7 @@ const {
   players,
   parentChildRelations,
   events,
+  matches,
   attendances,
   venues,
   memberCars,
@@ -147,6 +156,9 @@ export interface SimpleCarpoolContextResponse {
   previousEquipmentSnapshot?: SimpleCarpoolPreviousEquipmentSnapshot | null;
   venues: SimpleCarpoolVenueOption[];
   homeGround: string;
+  routeConfig: CarpoolRouteConfig;
+  hasSavedRouteConfig: boolean;
+  suggestedDepartureLocation: string;
   existingCars: SimpleCarpoolExistingCar[];
 }
 
@@ -164,6 +176,7 @@ export interface SimpleCarpoolSavePayload {
     destination?: string;
     notes?: string;
   };
+  routeConfig?: Partial<CarpoolRouteConfig>;
   cars: Array<{
     id?: string;
     driverMemberId: string; // tm_... または "__custom__"
@@ -284,7 +297,14 @@ function buildDemoContext(): SimpleCarpoolContextResponse {
     success: true,
     isDemo: true,
     selectedEventId: "demo-event-carpool",
-    homeGround: "ホームグラウンド",
+    homeGround: "桜本小学校 正門前",
+    hasSavedRouteConfig: true,
+    suggestedDepartureLocation: "桜本小学校 正門前",
+    routeConfig: {
+      ...createEmptyCarpoolRouteConfig(),
+      departureLocation: "桜本小学校 正門前",
+      gatherTimeText: "07:45 集合 / 08:00 出発",
+    },
     events: [
       {
         id: "demo-event-carpool",
@@ -292,7 +312,7 @@ function buildDemoContext(): SimpleCarpoolContextResponse {
         dateKey: "2026-08-30",
         dateLabel: "8/30(日)",
         timeLabel: "07:45",
-        location: "〇〇市民球場 第1駐車場",
+        location: "多摩川緑地野球場 第1駐車場",
         notes: "道具車はボールケース・テントを積載",
         carCount: 3,
       },
@@ -678,39 +698,88 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
         null;
     }
 
-    const [eventAttendanceRows, existingCarpoolRows, eventEquipmentRows] =
-      selectedEvent
-        ? await Promise.all([
-            db
-              .select()
-              .from(attendances)
-              .where(eq(attendances.eventId, selectedEvent.id))
-              .all(),
-            db
-              .select({
-                id: eventCarpools.id,
-                driverId: eventCarpools.driverId,
-                driverName: teamMembers.name,
-                carId: eventCarpools.carId,
-                carName: memberCars.name,
-                numberPlate: memberCars.numberPlate,
-                capacity: eventCarpools.capacity,
-                carType: eventCarpools.carType,
-                returnRidersJson: eventCarpools.returnRidersJson,
-              })
-              .from(eventCarpools)
-              .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
-              .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
-              .where(eq(eventCarpools.eventId, selectedEvent.id))
-              .all(),
-            db
-              .select()
-              .from(eventEquipments)
-              .where(eq(eventEquipments.eventId, selectedEvent.id))
-              .all()
-              .catch(() => []),
-          ])
-        : [[], [], []];
+    const targetEventDateKey = selectedEvent
+      ? toJstDateParts(new Date(selectedEvent.startAt)).dateKey
+      : getTodayJstDateKey();
+    const todayKey = getTodayJstDateKey();
+
+    const [
+      eventAttendanceRows,
+      existingCarpoolRows,
+      eventEquipmentRows,
+      selectedSettingsRow,
+      sameDayMatches,
+    ] = selectedEvent
+      ? await Promise.all([
+          db
+            .select()
+            .from(attendances)
+            .where(eq(attendances.eventId, selectedEvent.id))
+            .all(),
+          db
+            .select({
+              id: eventCarpools.id,
+              driverId: eventCarpools.driverId,
+              driverName: teamMembers.name,
+              carId: eventCarpools.carId,
+              carName: memberCars.name,
+              numberPlate: memberCars.numberPlate,
+              capacity: eventCarpools.capacity,
+              carType: eventCarpools.carType,
+              returnRidersJson: eventCarpools.returnRidersJson,
+            })
+            .from(eventCarpools)
+            .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
+            .leftJoin(memberCars, eq(eventCarpools.carId, memberCars.id))
+            .where(eq(eventCarpools.eventId, selectedEvent.id))
+            .all(),
+          db
+            .select()
+            .from(eventEquipments)
+            .where(eq(eventEquipments.eventId, selectedEvent.id))
+            .all()
+            .catch(() => []),
+          db
+            .select({
+              routeConfigJson: eventCarpoolSettings.routeConfigJson,
+            })
+            .from(eventCarpoolSettings)
+            .where(eq(eventCarpoolSettings.eventId, selectedEvent.id))
+            .get()
+            .catch(() => null),
+          db
+            .select({
+              matchDayOps: matches.matchDayOps,
+            })
+            .from(matches)
+            .where(
+              and(
+                eq(matches.teamId, teamId),
+                eq(matches.date, targetEventDateKey)
+              )
+            )
+            .all()
+            .catch(() => []),
+        ])
+      : [[], [], [], null, []];
+
+    const parsedRoute = parseCarpoolRouteConfig(
+      selectedSettingsRow?.routeConfigJson
+    );
+    let matchOpsGatherPlace = "";
+    for (const sm of sameDayMatches) {
+      const ops = parseMatchDayOpsJson(sm.matchDayOps);
+      const gp = ops?.gatherPlace?.trim();
+      if (gp) {
+        matchOpsGatherPlace = gp;
+        break;
+      }
+    }
+    const suggestedDepartureLocation = (
+      matchOpsGatherPlace ||
+      teamRow.homeGround ||
+      ""
+    ).trim();
 
     const cpIds = existingCarpoolRows.map((cp) => cp.id);
     const existingRiderRows =
@@ -781,11 +850,6 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
         carsByOwnerId.set(ownerId, list);
       }
     }
-
-    const targetEventDateKey = selectedEvent
-      ? toJstDateParts(new Date(selectedEvent.startAt)).dateKey
-      : getTodayJstDateKey();
-    const todayKey = getTodayJstDateKey();
 
     const onLeavePlayerIdsOnEvent = new Set<string>();
     const playersWithResolvedCondition = allPlayers
@@ -1098,6 +1162,9 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
       previousEquipmentSnapshot,
       venues: allVenues,
       homeGround: teamRow.homeGround || "",
+      routeConfig: parsedRoute.config,
+      hasSavedRouteConfig: parsedRoute.isExplicit,
+      suggestedDepartureLocation,
       existingCars,
     };
 
@@ -1165,7 +1232,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
       const title = (newEv?.title || "遠征・試合").trim();
       const dateStr = (newEv?.date || "").trim();
       const timeStr = (newEv?.gatherTime || "08:00").trim();
-      const destination = (newEv?.destination || "グラウンド").trim();
+      const destination = (newEv?.destination || "").trim();
       const notes = (newEv?.notes || "").trim();
 
       targetEventId = `ev_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -1177,7 +1244,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         title,
         startAt: startAtDate,
         eventType: "match",
-        location: destination,
+        location: destination || null,
         description: notes || null,
         status: "scheduled",
       });
@@ -1195,13 +1262,10 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
       }
 
       if (body.eventPatch) {
-        const updateFields: { location?: string; description?: string | null } =
+        const updateFields: { location?: string | null; description?: string | null } =
           {};
-        if (
-          typeof body.eventPatch.destination === "string" &&
-          body.eventPatch.destination.trim()
-        ) {
-          updateFields.location = body.eventPatch.destination.trim();
+        if (typeof body.eventPatch.destination === "string") {
+          updateFields.location = body.eventPatch.destination.trim() || null;
         }
         if (typeof body.eventPatch.notes === "string") {
           updateFields.description = body.eventPatch.notes.trim() || null;
@@ -1256,6 +1320,12 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         .get(),
     ]);
 
+    const hasIncomingRoute =
+      body.routeConfig !== undefined && body.routeConfig !== null;
+    const serializedRouteConfig = hasIncomingRoute
+      ? serializeCarpoolRouteConfig(body.routeConfig)
+      : null;
+
     if (!existingSettings) {
       await db.insert(eventCarpoolSettings).values({
         id: `ecs_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -1264,7 +1334,13 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         gasolinePrice: 170,
         splitMethod: "by_team",
         noParentChild: false,
+        routeConfigJson: serializedRouteConfig,
       });
+    } else if (hasIncomingRoute) {
+      await db
+        .update(eventCarpoolSettings)
+        .set({ routeConfigJson: serializedRouteConfig })
+        .where(eq(eventCarpoolSettings.id, existingSettings.id));
     }
 
     const validMemberById = new Map(existingMembers.map((m) => [m.id, m]));
@@ -1626,6 +1702,134 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
     console.error("[POST /api/liff/carpool-simple/save] Error:", error);
     return c.json(
       { success: false, error: "簡易配車の保存に失敗しました" },
+      500
+    );
+  }
+});
+
+/**
+ * PUT /api/liff/carpool-simple/route
+ * 配車ルート設定（出発地・集合時刻・経由地・目的地・復路設定・ルートメモ・連絡メモ）のみの非破壊更新
+ */
+liffCarpoolSimpleRouter.put("/route", async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      teamId?: string;
+      eventId?: string;
+      destination?: string;
+      notes?: string;
+      routeConfig?: Partial<CarpoolRouteConfig>;
+    };
+
+    const teamId = (body.teamId || "").trim();
+    const eventId = (body.eventId || "").trim();
+    if (!teamId || !eventId) {
+      return c.json(
+        { success: false, error: "チームIDと予定IDが必要です" },
+        400
+      );
+    }
+
+    const sanitized = sanitizeCarpoolRouteConfig(body.routeConfig);
+
+    if (teamId === "demo-team") {
+      return c.json({
+        success: true,
+        isDemo: true,
+        eventId: eventId || "demo-event-carpool",
+        destination: (body.destination ?? "").trim(),
+        notes: (body.notes ?? "").trim(),
+        routeConfig: sanitized,
+      });
+    }
+
+    await ensureAllSchemasOnce(c.env.DB);
+    const access = await resolveCallerTeamAccess(c);
+    if (
+      !access.isAuthenticated ||
+      (!access.canEditCarpoolForTeam(teamId) && !access.canManageTeamId(teamId))
+    ) {
+      return c.json(
+        { success: false, error: "配車ルートを編集する権限がありません" },
+        403
+      );
+    }
+
+    const db = drizzle(c.env.DB);
+    const evCheck = await db
+      .select({
+        id: events.id,
+        location: events.location,
+        description: events.description,
+      })
+      .from(events)
+      .where(and(eq(events.id, eventId), eq(events.teamId, teamId)))
+      .get();
+
+    if (!evCheck) {
+      return c.json(
+        { success: false, error: "指定された予定が見つかりません" },
+        404
+      );
+    }
+
+    const eventUpdates: { location?: string | null; description?: string | null } =
+      {};
+    if (typeof body.destination === "string") {
+      eventUpdates.location = body.destination.trim() || null;
+    }
+    if (typeof body.notes === "string") {
+      eventUpdates.description = body.notes.trim() || null;
+    }
+    if (Object.keys(eventUpdates).length > 0) {
+      await db
+        .update(events)
+        .set(eventUpdates)
+        .where(eq(events.id, eventId));
+    }
+
+    const serialized = JSON.stringify(sanitized);
+    const existingSettings = await db
+      .select({ id: eventCarpoolSettings.id })
+      .from(eventCarpoolSettings)
+      .where(eq(eventCarpoolSettings.eventId, eventId))
+      .get();
+
+    if (existingSettings) {
+      await db
+        .update(eventCarpoolSettings)
+        .set({ routeConfigJson: serialized })
+        .where(eq(eventCarpoolSettings.id, existingSettings.id));
+    } else {
+      await db.insert(eventCarpoolSettings).values({
+        id: `ecs_${crypto.randomUUID().replace(/-/g, "")}`,
+        eventId,
+        distanceKm: 0,
+        gasolinePrice: 170,
+        splitMethod: "by_team",
+        noParentChild: false,
+        routeConfigJson: serialized,
+      });
+    }
+
+    return c.json({
+      success: true,
+      isDemo: false,
+      eventId,
+      destination:
+        typeof body.destination === "string"
+          ? body.destination.trim()
+          : (evCheck.location || "").trim(),
+      notes:
+        typeof body.notes === "string"
+          ? body.notes.trim()
+          : (evCheck.description || "").trim(),
+      routeConfig: sanitized,
+    });
+  } catch (error) {
+    console.error("[PUT /api/liff/carpool-simple/route] Error:", error);
+    return c.json(
+      { success: false, error: "配車ルートの保存に失敗しました" },
       500
     );
   }

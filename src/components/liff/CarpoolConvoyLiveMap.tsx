@@ -9,6 +9,10 @@ import { useLiffPermissions } from "@/components/liff/LiffProvider";
 import { invalidateLiffApiCache } from "@/lib/liff/api-cache";
 import { openExternalUrlInDefaultBrowser } from "@/lib/liff/external-link";
 import {
+  buildGoogleMapsRouteUrl,
+  type CarpoolRouteStop,
+} from "@/lib/liff/carpool-route";
+import {
   Car,
   ChevronDown,
   ChevronUp,
@@ -18,6 +22,7 @@ import {
   Loader2,
   MapPin,
   Navigation,
+  Pencil,
   Radio,
   ShieldCheck,
   X,
@@ -46,6 +51,11 @@ interface CarpoolConvoyLiveMapProps {
   direction: ConvoyDirection;
   destinationText: string;
   gatherLocationText: string;
+  waypoints?: CarpoolRouteStop[];
+  routeMemo?: string | null;
+  routeRevision?: number;
+  canEditRoute?: boolean;
+  onOpenRouteEditor?: () => void;
   cars: ConvoyCarItem[];
   userId?: string | null;
   userName?: string | null;
@@ -92,6 +102,16 @@ interface GoogleMarkerInstance {
   addListener(eventName: string, handler: () => void): { remove(): void };
 }
 
+interface GooglePolylineInstance {
+  setPath(path: GoogleLatLngLiteral[]): void;
+  setOptions?(opts: {
+    strokeColor?: string;
+    strokeOpacity?: number;
+    strokeWeight?: number;
+  }): void;
+  setMap(map: GoogleMapInstance | null): void;
+}
+
 interface GoogleTrafficLayerInstance {
   setMap(map: GoogleMapInstance | null): void;
 }
@@ -122,6 +142,14 @@ interface GoogleMapsNamespace {
     zIndex?: number;
     title?: string;
   }) => GoogleMarkerInstance;
+  Polyline: new (opts: {
+    path: GoogleLatLngLiteral[];
+    map: GoogleMapInstance;
+    strokeColor: string;
+    strokeOpacity: number;
+    strokeWeight: number;
+    geodesic?: boolean;
+  }) => GooglePolylineInstance;
   TrafficLayer: new () => GoogleTrafficLayerInstance;
   LatLngBounds: new () => GoogleLatLngBoundsInstance;
   Size: new (width: number, height: number) => unknown;
@@ -369,6 +397,46 @@ function buildDestinationMarkerSvgDataUrl(title: string): string {
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
+function buildOriginMarkerSvgDataUrl(title: string): string {
+  const clipped = title.length > 9 ? `${title.slice(0, 9)}…` : title;
+  const svgW = 128;
+  const svgH = 66;
+  const cx = svgW / 2;
+  const cy = 46;
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+    <rect x="4" y="2" width="${svgW - 8}" height="22" rx="6" fill="#0f172a"/>
+    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="900" fill="#ffffff">${escapeXml(
+      clipped
+    )}</text>
+    <circle cx="${cx}" cy="${cy}" r="14" fill="#0d9488" stroke="#ffffff" stroke-width="3"/>
+    <text x="${cx}" y="${cy + 3.5}" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="900" fill="#ffffff">出発</text>
+  </svg>`;
+
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
+function buildWaypointMarkerSvgDataUrl(index: number, title: string): string {
+  const clipped = title.length > 9 ? `${title.slice(0, 9)}…` : title;
+  const svgW = 124;
+  const svgH = 62;
+  const cx = svgW / 2;
+  const cy = 44;
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+    <rect x="4" y="2" width="${svgW - 8}" height="20" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+    <text x="${cx}" y="16" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="900" fill="#0f172a">${escapeXml(
+      clipped
+    )}</text>
+    <circle cx="${cx}" cy="${cy}" r="11.5" fill="#d97706" stroke="#ffffff" stroke-width="2.5"/>
+    <text x="${cx}" y="${cy + 4}" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="900" fill="#ffffff">${
+      index + 1
+    }</text>
+  </svg>`;
+
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
 const STAMP_OPTIONS: Array<{
   status: ConvoyVehicleStatus;
   buttonLabel: string;
@@ -385,6 +453,11 @@ export function CarpoolConvoyLiveMap({
   direction,
   destinationText,
   gatherLocationText,
+  waypoints,
+  routeMemo,
+  routeRevision = 0,
+  canEditRoute = false,
+  onOpenRouteEditor,
   cars,
   userId,
   userName,
@@ -429,6 +502,11 @@ export function CarpoolConvoyLiveMap({
   const [showTraffic, setShowTraffic] = useState(true);
   const [resolvedDestCoords, setResolvedDestCoords] =
     useState<GoogleLatLngLiteral | null>(null);
+  const [resolvedOriginCoords, setResolvedOriginCoords] =
+    useState<GoogleLatLngLiteral | null>(null);
+  const [resolvedWaypointCoords, setResolvedWaypointCoords] = useState<
+    Array<GoogleLatLngLiteral | null>
+  >([]);
   const [googleSdkReady, setGoogleSdkReady] = useState(false);
   const [googleMapAuthFailed, setGoogleMapAuthFailed] = useState(false);
 
@@ -459,6 +537,9 @@ export function CarpoolConvoyLiveMap({
   const mapInstanceRef = useRef<GoogleMapInstance | null>(null);
   const trafficLayerRef = useRef<GoogleTrafficLayerInstance | null>(null);
   const destMarkerRef = useRef<GoogleMarkerInstance | null>(null);
+  const originMarkerRef = useRef<GoogleMarkerInstance | null>(null);
+  const waypointMarkersRef = useRef<GoogleMarkerInstance[]>([]);
+  const routePolylineRef = useRef<GooglePolylineInstance | null>(null);
   const vehicleMarkersRef = useRef<Map<string, GoogleMarkerInstance>>(new Map());
   const userHasInteractedMapRef = useRef(false);
   const hasAutoFittedRef = useRef(false);
@@ -475,6 +556,7 @@ export function CarpoolConvoyLiveMap({
   } | null>(null);
   const lastSentAtRef = useRef<number>(0);
   const isPollingInFlightRef = useRef(false);
+  const pendingRefetchRef = useRef(false);
 
   // イベント・チーム切替時に自動割当フラグをリセット
   useEffect(() => {
@@ -490,7 +572,11 @@ export function CarpoolConvoyLiveMap({
   carsRef.current = cars;
 
   const fetchSnapshot = useCallback(async () => {
-    if (!eventId || isPollingInFlightRef.current) return;
+    if (!eventId) return;
+    if (isPollingInFlightRef.current) {
+      pendingRefetchRef.current = true;
+      return;
+    }
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     isPollingInFlightRef.current = true;
     try {
@@ -534,12 +620,24 @@ export function CarpoolConvoyLiveMap({
     } finally {
       isPollingInFlightRef.current = false;
       setIsInitialLoading(false);
+      if (pendingRefetchRef.current) {
+        pendingRefetchRef.current = false;
+        void fetchSnapshot();
+      }
     }
   }, [teamId, eventId, direction, effectiveUserId, effectiveUserName]);
 
   useEffect(() => {
     void fetchSnapshot();
   }, [fetchSnapshot]);
+
+  useEffect(() => {
+    if (routeRevision > 0) {
+      hasAutoFittedRef.current = false;
+      userHasInteractedMapRef.current = false;
+      void fetchSnapshot();
+    }
+  }, [routeRevision, fetchSnapshot]);
 
   const hasActiveSharingVehicle = useMemo(() => {
     if (isBroadcasting) return true;
@@ -1028,16 +1126,135 @@ export function CarpoolConvoyLiveMap({
     return envKey || null;
   }, [snapshot?.googleMapsApiKey]);
 
-  // サーバー側で既に緯度経度が判明している場合は即時反映
+  const ignoredGeoQueries = useMemo(
+    () => new Set(["出発地未設定", "目的地未設定", "集合場所", "解散場所"]),
+    []
+  );
+
+  const destQuery = useMemo(
+    () =>
+      (
+        (!effectiveIsDemo
+          ? snapshot?.destination?.directionsTarget ||
+            snapshot?.destination?.address ||
+            snapshot?.destination?.name
+          : "") ||
+        (direction === "outbound" ? destinationText : gatherLocationText) ||
+        snapshot?.destination?.directionsTarget ||
+        snapshot?.destination?.address ||
+        snapshot?.destination?.name ||
+        ""
+      ).trim(),
+    [
+      effectiveIsDemo,
+      snapshot?.destination,
+      destinationText,
+      gatherLocationText,
+      direction,
+    ]
+  );
+
+  const originQuery = useMemo(
+    () =>
+      (
+        (!effectiveIsDemo
+          ? snapshot?.gatherPoint?.directionsTarget ||
+            snapshot?.gatherPoint?.address ||
+            snapshot?.gatherPoint?.name
+          : "") ||
+        (direction === "outbound" ? gatherLocationText : destinationText) ||
+        snapshot?.gatherPoint?.directionsTarget ||
+        snapshot?.gatherPoint?.address ||
+        snapshot?.gatherPoint?.name ||
+        ""
+      ).trim(),
+    [
+      effectiveIsDemo,
+      snapshot?.gatherPoint,
+      gatherLocationText,
+      destinationText,
+      direction,
+    ]
+  );
+
+  const effectiveWaypoints = useMemo(() => {
+    const snapByName = new Map(
+      (snapshot?.waypoints || []).map((w) => [w.name.trim(), w])
+    );
+    if (waypoints !== undefined) {
+      return waypoints
+        .map((w) => {
+          const cleanName = (w.name || "").trim();
+          if (!cleanName) return null;
+          const snap = snapByName.get(cleanName);
+          return {
+            name: cleanName,
+            query: (snap?.directionsTarget || snap?.address || cleanName).trim(),
+            lat: typeof snap?.latitude === "number" ? snap.latitude : null,
+            lng: typeof snap?.longitude === "number" ? snap.longitude : null,
+          };
+        })
+        .filter(
+          (
+            item
+          ): item is {
+            name: string;
+            query: string;
+            lat: number | null;
+            lng: number | null;
+          } => Boolean(item)
+        );
+    }
+    return (snapshot?.waypoints || [])
+      .map((w) => ({
+        name: (w.name || "").trim(),
+        query: (w.directionsTarget || w.address || w.name || "").trim(),
+        lat: typeof w.latitude === "number" ? w.latitude : null,
+        lng: typeof w.longitude === "number" ? w.longitude : null,
+      }))
+      .filter((w) => Boolean(w.name));
+  }, [waypoints, snapshot?.waypoints]);
+
+  const effectiveWaypointsKey = useMemo(
+    () =>
+      effectiveWaypoints
+        .map((w) => `${w.name}:${w.query}:${w.lat ?? ""},${w.lng ?? ""}`)
+        .join("|"),
+    [effectiveWaypoints]
+  );
+
+  // サーバー側緯度経度の反映 ＆ 文字列変更時の古い座標クリア
   useEffect(() => {
-    const lat = snapshot?.destination?.latitude;
-    const lng = snapshot?.destination?.longitude;
+    const lat = !effectiveIsDemo ? snapshot?.destination?.latitude : null;
+    const lng = !effectiveIsDemo ? snapshot?.destination?.longitude : null;
     if (typeof lat === "number" && typeof lng === "number") {
       setResolvedDestCoords({ lat, lng });
     } else {
       setResolvedDestCoords(null);
     }
-  }, [snapshot?.destination?.latitude, snapshot?.destination?.longitude, direction]);
+  }, [
+    effectiveIsDemo,
+    snapshot?.destination?.latitude,
+    snapshot?.destination?.longitude,
+    destQuery,
+    direction,
+  ]);
+
+  useEffect(() => {
+    const lat = !effectiveIsDemo ? snapshot?.gatherPoint?.latitude : null;
+    const lng = !effectiveIsDemo ? snapshot?.gatherPoint?.longitude : null;
+    if (typeof lat === "number" && typeof lng === "number") {
+      setResolvedOriginCoords({ lat, lng });
+    } else {
+      setResolvedOriginCoords(null);
+    }
+  }, [
+    effectiveIsDemo,
+    snapshot?.gatherPoint?.latitude,
+    snapshot?.gatherPoint?.longitude,
+    originQuery,
+    direction,
+  ]);
 
   // Google Maps JS API ロード
   useEffect(() => {
@@ -1073,24 +1290,19 @@ export function CarpoolConvoyLiveMap({
     };
   }, [effectiveApiKey, isExpanded]);
 
-  // サーバー側で緯度経度が未確定の場合、Google Maps Geocoder で1回のみ解決（localStorageキャッシュ）
+  // 目的地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
   useEffect(() => {
     if (
       !googleSdkReady ||
       !gmapsNsRef.current ||
-      resolvedDestCoords !== null
+      resolvedDestCoords !== null ||
+      !destQuery ||
+      ignoredGeoQueries.has(destQuery)
     ) {
       return;
     }
-    const query = (
-      snapshot?.destination?.directionsTarget ||
-      snapshot?.destination?.address ||
-      snapshot?.destination?.name ||
-      destinationText
-    ).trim();
-    if (!query) return;
 
-    const cacheKey = `${GEOCODE_CACHE_PREFIX}${query}`;
+    const cacheKey = `${GEOCODE_CACHE_PREFIX}${destQuery}`;
     try {
       const cached = localStorage.getItem(cacheKey);
       if (cached) {
@@ -1107,8 +1319,10 @@ export function CarpoolConvoyLiveMap({
       // ignore storage error
     }
 
+    let cancelled = false;
     const geocoder = new gmapsNsRef.current.Geocoder();
-    geocoder.geocode({ address: query, region: "JP" }, (results, status) => {
+    geocoder.geocode({ address: destQuery, region: "JP" }, (results, status) => {
+      if (cancelled) return;
       if (status === "OK" && results && results[0]?.geometry?.location) {
         const loc = results[0].geometry.location;
         const coords = { lat: loc.lat(), lng: loc.lng() };
@@ -1120,12 +1334,132 @@ export function CarpoolConvoyLiveMap({
         }
       }
     });
-  }, [
-    googleSdkReady,
-    resolvedDestCoords,
-    snapshot?.destination,
-    destinationText,
-  ]);
+    return () => {
+      cancelled = true;
+    };
+  }, [googleSdkReady, resolvedDestCoords, destQuery, ignoredGeoQueries]);
+
+  // 出発地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
+  useEffect(() => {
+    if (
+      !googleSdkReady ||
+      !gmapsNsRef.current ||
+      resolvedOriginCoords !== null ||
+      !originQuery ||
+      ignoredGeoQueries.has(originQuery)
+    ) {
+      return;
+    }
+
+    const cacheKey = `${GEOCODE_CACHE_PREFIX}${originQuery}`;
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached) as GoogleLatLngLiteral;
+        if (
+          typeof parsed?.lat === "number" &&
+          typeof parsed?.lng === "number"
+        ) {
+          setResolvedOriginCoords(parsed);
+          return;
+        }
+      }
+    } catch {
+      // ignore storage error
+    }
+
+    let cancelled = false;
+    const geocoder = new gmapsNsRef.current.Geocoder();
+    geocoder.geocode(
+      { address: originQuery, region: "JP" },
+      (results, status) => {
+        if (cancelled) return;
+        if (status === "OK" && results && results[0]?.geometry?.location) {
+          const loc = results[0].geometry.location;
+          const coords = { lat: loc.lat(), lng: loc.lng() };
+          setResolvedOriginCoords(coords);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(coords));
+          } catch {
+            // ignore
+          }
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [googleSdkReady, resolvedOriginCoords, originQuery, ignoredGeoQueries]);
+
+  // 経由地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
+  useEffect(() => {
+    const initialCoords: Array<GoogleLatLngLiteral | null> =
+      effectiveWaypoints.map((w) => {
+        if (typeof w.lat === "number" && typeof w.lng === "number") {
+          return { lat: w.lat, lng: w.lng };
+        }
+        if (w.query && !ignoredGeoQueries.has(w.query)) {
+          try {
+            const cached = localStorage.getItem(
+              `${GEOCODE_CACHE_PREFIX}${w.query}`
+            );
+            if (cached) {
+              const parsed = JSON.parse(cached) as GoogleLatLngLiteral;
+              if (
+                typeof parsed?.lat === "number" &&
+                typeof parsed?.lng === "number"
+              ) {
+                return parsed;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return null;
+      });
+
+    setResolvedWaypointCoords(initialCoords);
+
+    if (!googleSdkReady || !gmapsNsRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    const geocoder = new gmapsNsRef.current.Geocoder();
+
+    effectiveWaypoints.forEach((wp, idx) => {
+      if (initialCoords[idx] !== null) return;
+      if (!wp.query || ignoredGeoQueries.has(wp.query)) return;
+
+      geocoder.geocode({ address: wp.query, region: "JP" }, (results, status) => {
+        if (cancelled) return;
+        if (status === "OK" && results && results[0]?.geometry?.location) {
+          const loc = results[0].geometry.location;
+          const coords = { lat: loc.lat(), lng: loc.lng() };
+          try {
+            localStorage.setItem(
+              `${GEOCODE_CACHE_PREFIX}${wp.query}`,
+              JSON.stringify(coords)
+            );
+          } catch {
+            // ignore
+          }
+          setResolvedWaypointCoords((prev) => {
+            if (prev.length !== effectiveWaypoints.length) return prev;
+            const next = [...prev];
+            next[idx] = coords;
+            return next;
+          });
+        }
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [googleSdkReady, effectiveWaypointsKey, ignoredGeoQueries]);
 
   // Google Map インスタンス生成
   useEffect(() => {
@@ -1141,10 +1475,11 @@ export function CarpoolConvoyLiveMap({
 
     if (!mapInstanceRef.current) {
       const gmaps = gmapsNsRef.current;
-      const initialCenter = resolvedDestCoords || {
-        lat: 35.5458,
-        lng: 139.6895,
-      };
+      const initialCenter = resolvedDestCoords ||
+        resolvedOriginCoords || {
+          lat: 35.5458,
+          lng: 139.6895,
+        };
       const map = new gmaps.Map(mapDomRef.current, {
         center: initialCenter,
         zoom: 13,
@@ -1168,15 +1503,22 @@ export function CarpoolConvoyLiveMap({
     googleMapAuthFailed,
     isExpanded,
     resolvedDestCoords,
+    resolvedOriginCoords,
     mapType,
     showTraffic,
   ]);
 
-  // 折りたたみ時および画面離脱（アンマウント）時にマーカー・TrafficLayer参照を確実解放
+  // 折りたたみ時および画面離脱（アンマウント）時にマーカー・Polyline・TrafficLayer参照を確実解放
   useEffect(() => {
     const cleanupMapLayerRefs = () => {
       destMarkerRef.current?.setMap(null);
       destMarkerRef.current = null;
+      originMarkerRef.current?.setMap(null);
+      originMarkerRef.current = null;
+      waypointMarkersRef.current.forEach((m) => m.setMap(null));
+      waypointMarkersRef.current = [];
+      routePolylineRef.current?.setMap(null);
+      routePolylineRef.current = null;
       vehicleMarkersRef.current.forEach((m) => m.setMap(null));
       vehicleMarkersRef.current.clear();
       trafficLayerRef.current?.setMap(null);
@@ -1209,10 +1551,22 @@ export function CarpoolConvoyLiveMap({
   // 5. 各号車の表示データ合成 & マーカー同期
   // ==========================================
   const nowRefMs = snapshot?.serverTime || Date.now();
-  const activeTargetLabel =
-    direction === "outbound"
-      ? snapshot?.destination?.name || destinationText
-      : snapshot?.destination?.name || gatherLocationText;
+  const activeTargetLabel = (
+    (effectiveIsDemo
+      ? direction === "outbound"
+        ? destinationText
+        : gatherLocationText
+      : snapshot?.destination?.name ||
+        (direction === "outbound" ? destinationText : gatherLocationText)) || ""
+  ).trim();
+  const activeOriginLabel = (
+    (effectiveIsDemo
+      ? direction === "outbound"
+        ? gatherLocationText
+        : destinationText
+      : snapshot?.gatherPoint?.name ||
+        (direction === "outbound" ? gatherLocationText : destinationText)) || ""
+  ).trim();
 
   const enrichedCars = useMemo(() => {
     return cars.map((car) => {
@@ -1275,6 +1629,18 @@ export function CarpoolConvoyLiveMap({
     const bounds = new gmaps.LatLngBounds();
     let pointCount = 0;
 
+    if (resolvedOriginCoords) {
+      bounds.extend(resolvedOriginCoords);
+      pointCount += 1;
+    }
+
+    for (const wpPt of resolvedWaypointCoords) {
+      if (wpPt) {
+        bounds.extend(wpPt);
+        pointCount += 1;
+      }
+    }
+
     if (resolvedDestCoords) {
       bounds.extend(resolvedDestCoords);
       pointCount += 1;
@@ -1294,22 +1660,74 @@ export function CarpoolConvoyLiveMap({
 
     if (pointCount >= 2 && !bounds.isEmpty()) {
       map.fitBounds(bounds, 52);
-    } else if (resolvedDestCoords) {
-      map.setCenter(resolvedDestCoords);
+    } else if (resolvedDestCoords || resolvedOriginCoords) {
+      map.setCenter((resolvedDestCoords || resolvedOriginCoords)!);
       map.setZoom(14);
     }
-  }, [resolvedDestCoords, enrichedCars]);
+  }, [
+    resolvedDestCoords,
+    resolvedOriginCoords,
+    resolvedWaypointCoords,
+    enrichedCars,
+  ]);
 
-  // Google Maps マーカー差分更新（マップ再読込ゼロ）
+  // Google Maps マーカー・ルートライン差分更新（マップ再読込ゼロ）
   useEffect(() => {
     const map = mapInstanceRef.current;
     const gmaps = gmapsNsRef.current;
     if (!map || !gmaps || !googleSdkReady || googleMapAuthFailed) return;
 
+    // 出発地マーカー更新
+    if (resolvedOriginCoords) {
+      const originTitle = activeOriginLabel || "出発地";
+      const originIcon: GoogleMarkerIconSpec = {
+        url: buildOriginMarkerSvgDataUrl(originTitle),
+        scaledSize: new gmaps.Size(128, 66),
+        anchor: new gmaps.Point(64, 46),
+      };
+      if (!originMarkerRef.current) {
+        originMarkerRef.current = new gmaps.Marker({
+          position: resolvedOriginCoords,
+          map,
+          icon: originIcon,
+          zIndex: 45,
+          title: originTitle,
+        });
+      } else {
+        originMarkerRef.current.setPosition(resolvedOriginCoords);
+        originMarkerRef.current.setIcon(originIcon);
+      }
+    } else if (originMarkerRef.current) {
+      originMarkerRef.current.setMap(null);
+      originMarkerRef.current = null;
+    }
+
+    // 経由地マーカー更新
+    waypointMarkersRef.current.forEach((mk) => mk.setMap(null));
+    waypointMarkersRef.current = [];
+    effectiveWaypoints.forEach((wp, idx) => {
+      const coords = resolvedWaypointCoords[idx];
+      if (!coords) return;
+      const wpIcon: GoogleMarkerIconSpec = {
+        url: buildWaypointMarkerSvgDataUrl(idx, wp.name),
+        scaledSize: new gmaps.Size(124, 62),
+        anchor: new gmaps.Point(62, 44),
+      };
+      const mk = new gmaps.Marker({
+        position: coords,
+        map,
+        icon: wpIcon,
+        zIndex: 48,
+        title: `経由${idx + 1}: ${wp.name}`,
+      });
+      waypointMarkersRef.current.push(mk);
+    });
+
     // 🏁 目的地マーカー更新
     if (resolvedDestCoords) {
+      const destTitle = activeTargetLabel || "目的地";
       const destIcon: GoogleMarkerIconSpec = {
-        url: buildDestinationMarkerSvgDataUrl(activeTargetLabel),
+        url: buildDestinationMarkerSvgDataUrl(destTitle),
         scaledSize: new gmaps.Size(128, 66),
         anchor: new gmaps.Point(64, 46),
       };
@@ -1319,12 +1737,43 @@ export function CarpoolConvoyLiveMap({
           map,
           icon: destIcon,
           zIndex: 50,
-          title: activeTargetLabel,
+          title: destTitle,
         });
       } else {
         destMarkerRef.current.setPosition(resolvedDestCoords);
         destMarkerRef.current.setIcon(destIcon);
       }
+    } else if (destMarkerRef.current) {
+      destMarkerRef.current.setMap(null);
+      destMarkerRef.current = null;
+    }
+
+    // ルート案内ライン（Polyline）更新
+    const routePath: GoogleLatLngLiteral[] = [];
+    if (resolvedOriginCoords) routePath.push(resolvedOriginCoords);
+    for (const wpPt of resolvedWaypointCoords) {
+      if (wpPt) routePath.push(wpPt);
+    }
+    if (resolvedDestCoords) routePath.push(resolvedDestCoords);
+
+    const lineColor = direction === "outbound" ? "#0d9488" : "#d97706";
+    if (routePath.length >= 2) {
+      if (!routePolylineRef.current) {
+        routePolylineRef.current = new gmaps.Polyline({
+          path: routePath,
+          map,
+          strokeColor: lineColor,
+          strokeOpacity: 0.85,
+          strokeWeight: 4,
+          geodesic: true,
+        });
+      } else {
+        routePolylineRef.current.setPath(routePath);
+        routePolylineRef.current.setOptions?.({ strokeColor: lineColor });
+      }
+    } else if (routePolylineRef.current) {
+      routePolylineRef.current.setMap(null);
+      routePolylineRef.current = null;
     }
 
     // ①〜N号車マーカー更新
@@ -1394,7 +1843,7 @@ export function CarpoolConvoyLiveMap({
 
     // 初回のみ全体が収まるよう自動ズーム
     if (!hasAutoFittedRef.current && !userHasInteractedMapRef.current) {
-      if (resolvedDestCoords || activeIds.size > 0) {
+      if (resolvedDestCoords || resolvedOriginCoords || activeIds.size > 0) {
         hasAutoFittedRef.current = true;
         fitAllPinsOnMap();
       }
@@ -1402,7 +1851,12 @@ export function CarpoolConvoyLiveMap({
   }, [
     enrichedCars,
     resolvedDestCoords,
+    resolvedOriginCoords,
+    resolvedWaypointCoords,
+    effectiveWaypoints,
     activeTargetLabel,
+    activeOriginLabel,
+    direction,
     selectedCarNumber,
     myCarpoolId,
     googleSdkReady,
@@ -1436,15 +1890,24 @@ export function CarpoolConvoyLiveMap({
   // ==========================================
   const handleOpenExternalNavigation = useCallback(() => {
     const target = (
-      snapshot?.destination?.directionsTarget ||
+      (!effectiveIsDemo ? snapshot?.destination?.directionsTarget : "") ||
       activeTargetLabel
     ).trim();
     if (!target) return;
-    const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(
-      target
-    )}&travelmode=driving`;
-    openExternalUrlInDefaultBrowser(navUrl);
-  }, [snapshot?.destination?.directionsTarget, activeTargetLabel]);
+    const navUrl = buildGoogleMapsRouteUrl({
+      destination: target,
+      waypoints: effectiveWaypoints.map((wp) => wp.query || wp.name),
+      fromCurrentLocation: true,
+    });
+    if (navUrl) {
+      openExternalUrlInDefaultBrowser(navUrl);
+    }
+  }, [
+    effectiveIsDemo,
+    snapshot?.destination?.directionsTarget,
+    activeTargetLabel,
+    effectiveWaypoints,
+  ]);
 
   const handleSaveApiKey = useCallback(async () => {
     setIsSavingKey(true);
@@ -1537,6 +2000,17 @@ export function CarpoolConvoyLiveMap({
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {canEditRoute && onOpenRouteEditor && eventId !== "convoy-test" && (
+              <button
+                type="button"
+                onClick={onOpenRouteEditor}
+                className="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-300 border border-slate-700 text-[11px] font-black flex items-center gap-1 cursor-pointer"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>ルート編集</span>
+              </button>
+            )}
+
             {canManageMapsKey &&
               snapshot?.googleMapsKeySource !== "env" && (
                 <button
@@ -1680,31 +2154,129 @@ export function CarpoolConvoyLiveMap({
                       <circle
                         cx="0"
                         cy="0"
-                        r="7"
-                        fill="#475569"
+                        r="8"
+                        fill="#0d9488"
                         stroke="#ffffff"
                         strokeWidth="2.5"
                       />
                       <rect
-                        x="-32"
-                        y="10"
-                        width="64"
+                        x="-44"
+                        y="11"
+                        width="116"
                         height="20"
                         rx="5"
                         fill="#ffffff"
-                        stroke="#94a3b8"
+                        stroke="#0d9488"
+                        strokeWidth="1.5"
                       />
                       <text
-                        x="0"
-                        y="24"
+                        x="14"
+                        y="25"
                         textAnchor="middle"
-                        fontSize="11"
+                        fontSize="10.5"
                         fontWeight="800"
-                        fill="#1e293b"
+                        fill="#0f172a"
                       >
-                        出発地
+                        {activeOriginLabel
+                          ? activeOriginLabel.length > 9
+                            ? `${activeOriginLabel.slice(0, 9)}…`
+                            : activeOriginLabel
+                          : "出発地未設定"}
                       </text>
                     </g>
+
+                    {/* 経由地ピン */}
+                    {effectiveWaypoints.map((wp, idx) => {
+                      const t = (idx + 1) / (effectiveWaypoints.length + 1);
+                      const cubicPt = (
+                        p0: [number, number],
+                        p1: [number, number],
+                        p2: [number, number],
+                        p3: [number, number],
+                        s: number
+                      ) => {
+                        const o = 1 - s;
+                        return {
+                          x: Math.round(
+                            o * o * o * p0[0] +
+                              3 * o * o * s * p1[0] +
+                              3 * o * s * s * p2[0] +
+                              s * s * s * p3[0]
+                          ),
+                          y: Math.round(
+                            o * o * o * p0[1] +
+                              3 * o * o * s * p1[1] +
+                              3 * o * s * s * p2[1] +
+                              s * s * s * p3[1]
+                          ),
+                        };
+                      };
+                      const pt =
+                        t <= 0.5
+                          ? cubicPt(
+                              [52, 248],
+                              [130, 235],
+                              [175, 180],
+                              [255, 158],
+                              t * 2
+                            )
+                          : cubicPt(
+                              [255, 158],
+                              [330, 138],
+                              [375, 105],
+                              [450, 62],
+                              (t - 0.5) * 2
+                            );
+                      const clippedWp =
+                        wp.name.length > 7
+                          ? `${wp.name.slice(0, 7)}…`
+                          : wp.name;
+                      return (
+                        <g
+                          key={`radar-wp-${idx}-${wp.name}`}
+                          transform={`translate(${pt.x}, ${pt.y})`}
+                        >
+                          <circle
+                            cx="0"
+                            cy="0"
+                            r="9"
+                            fill="#d97706"
+                            stroke="#ffffff"
+                            strokeWidth="2"
+                          />
+                          <text
+                            x="0"
+                            y="3.5"
+                            textAnchor="middle"
+                            fontSize="10"
+                            fontWeight="900"
+                            fill="#ffffff"
+                          >
+                            {idx + 1}
+                          </text>
+                          <rect
+                            x="-40"
+                            y="12"
+                            width="80"
+                            height="17"
+                            rx="4"
+                            fill="#fffbeb"
+                            stroke="#d97706"
+                            strokeWidth="1.5"
+                          />
+                          <text
+                            x="0"
+                            y="23.5"
+                            textAnchor="middle"
+                            fontSize="9.5"
+                            fontWeight="800"
+                            fill="#0f172a"
+                          >
+                            {clippedWp}
+                          </text>
+                        </g>
+                      );
+                    })}
 
                     {/* 🏁 目的地 */}
                     <g transform="translate(450, 62)">
@@ -1742,7 +2314,11 @@ export function CarpoolConvoyLiveMap({
                         fontWeight="900"
                         fill="#ffffff"
                       >
-                        {activeTargetLabel.slice(0, 9)}
+                        {activeTargetLabel
+                          ? activeTargetLabel.length > 9
+                            ? `${activeTargetLabel.slice(0, 9)}…`
+                            : activeTargetLabel
+                          : "目的地未設定"}
                       </text>
                     </g>
 
@@ -2048,15 +2624,33 @@ export function CarpoolConvoyLiveMap({
                 </p>
               )}
 
+              {(routeMemo || (!effectiveIsDemo && snapshot?.routeMemo)) && (
+                <div className="px-3 py-2 rounded-xl border border-border bg-card text-[11px] font-bold text-foreground">
+                  <span className="font-black text-teal-700 dark:text-teal-300 mr-1.5">
+                    🗺️ ルートメモ:
+                  </span>
+                  <span>
+                    {(routeMemo || (!effectiveIsDemo ? snapshot?.routeMemo : "") || "").trim()}
+                  </span>
+                </div>
+              )}
+
               {/* Googleマップ音声カーナビ起動ボタン（公式ブランドカラー #1A73E8 単色ソリッド） */}
               <button
                 type="button"
+                disabled={!activeTargetLabel}
                 onClick={handleOpenExternalNavigation}
-                className="w-full h-10 px-4 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-black flex items-center justify-center gap-2 shadow-2xs active:scale-98 transition-all cursor-pointer"
+                className="w-full h-10 px-4 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-black flex items-center justify-center gap-2 shadow-2xs active:scale-98 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Navigation className="w-4 h-4 shrink-0" />
                 <span className="truncate">
-                  Googleマップで「{activeTargetLabel}」へ音声ナビ起動
+                  {activeTargetLabel
+                    ? `Googleマップで「${activeTargetLabel}」へ音声ナビ起動${
+                        effectiveWaypoints.length > 0
+                          ? `（経由${effectiveWaypoints.length}件）`
+                          : ""
+                      }`
+                    : "目的地を設定すると音声ナビを起動できます"}
                 </span>
                 <ExternalLink className="w-3.5 h-3.5 shrink-0" />
               </button>
