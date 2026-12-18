@@ -599,6 +599,7 @@ export interface PreviousCarpoolEquipmentEntry {
   driverMemberId: string | null;
   isCargo: boolean;
   equipmentIds: string[];
+  customEquipments?: Array<{ name: string; quantity?: number }>;
 }
 
 /**

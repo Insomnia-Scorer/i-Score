@@ -25,6 +25,12 @@ import {
   type CarSlotForEquipmentCalc,
   type EquipmentSetItem,
 } from "@/lib/liff/equipment-sets-schema";
+import {
+  applyPreviousCarpoolCustomEquipments,
+  MAX_CUSTOM_EQUIPMENTS_PER_CAR,
+  mergeCustomEquipmentNamesIntoList,
+  type CustomCarpoolEquipmentItem,
+} from "@/lib/liff/carpool-custom-equipments";
 import type {
   SimpleCarpoolContextResponse,
   SimpleCarpoolDriverCandidate,
@@ -75,6 +81,7 @@ interface DraftCarSlot {
   isBus: boolean;
   riders: DraftRiderItem[];
   equipmentIds: string[];
+  customEquipments: CustomCarpoolEquipmentItem[];
   hasReturnDiff: boolean;
   returnRiders: DraftRiderItem[];
 }
@@ -157,6 +164,9 @@ export function SimpleCarpoolEditorModal({
   const [openPickerCarKey, setOpenPickerCarKey] = useState<string | null>(null);
   const [pickerTab, setPickerTab] = useState<"player" | "adult">("player");
   const [openEquipCarKey, setOpenEquipCarKey] = useState<string | null>(null);
+  const [customEquipDraftByCarKey, setCustomEquipDraftByCarKey] = useState<
+    Record<string, string>
+  >({});
   const [openReturnPickerCarKey, setOpenReturnPickerCarKey] = useState<
     string | null
   >(null);
@@ -173,6 +183,7 @@ export function SimpleCarpoolEditorModal({
     (data: SimpleCarpoolContextResponse) => {
       setCtx(data);
       setOpenEquipCarKey(null);
+      setCustomEquipDraftByCarKey({});
       setOpenReturnPickerCarKey(null);
       setIsSavingSetOpen(false);
       setQuickSetName("");
@@ -203,6 +214,7 @@ export function SimpleCarpoolEditorModal({
                 isBus: Boolean(data.drivers[0]?.cars[0]?.isBus),
                 riders: [],
                 equipmentIds: [],
+                customEquipments: [],
                 hasReturnDiff: false,
                 returnRiders: [],
               },
@@ -244,6 +256,9 @@ export function SimpleCarpoolEditorModal({
             equipmentIds: Array.isArray(ec.equipmentIds)
               ? [...ec.equipmentIds]
               : [],
+            customEquipments: Array.isArray(ec.customEquipments)
+              ? ec.customEquipments.map((item) => ({ ...item }))
+              : [],
             hasReturnDiff: Boolean(ec.hasReturnDiff),
             returnRiders: Array.isArray(ec.returnRiders)
               ? ec.returnRiders.map((r) => ({ ...r }))
@@ -275,6 +290,7 @@ export function SimpleCarpoolEditorModal({
                   isBus: Boolean(preferredCar?.isBus),
                   riders: [],
                   equipmentIds: [],
+                  customEquipments: [],
                   hasReturnDiff: false,
                   returnRiders: [],
                 };
@@ -302,6 +318,7 @@ export function SimpleCarpoolEditorModal({
                   isBus: Boolean(firstCar?.isBus),
                   riders: [],
                   equipmentIds: [],
+                  customEquipments: [],
                   hasReturnDiff: false,
                   returnRiders: [],
                 },
@@ -348,6 +365,7 @@ export function SimpleCarpoolEditorModal({
     if (!isOpen) return;
     setOpenPickerCarKey(null);
     setOpenEquipCarKey(null);
+    setCustomEquipDraftByCarKey({});
     setOpenReturnPickerCarKey(null);
     setIsSavingSetOpen(false);
     setQuickSetName("");
@@ -358,6 +376,7 @@ export function SimpleCarpoolEditorModal({
     (nextEventId: string) => {
       setOpenPickerCarKey(null);
       setOpenEquipCarKey(null);
+      setCustomEquipDraftByCarKey({});
       setOpenReturnPickerCarKey(null);
       setIsSavingSetOpen(false);
       setQuickSetName("");
@@ -391,6 +410,7 @@ export function SimpleCarpoolEditorModal({
                 isBus: Boolean(firstCar?.isBus),
                 riders: [],
                 equipmentIds: [],
+                customEquipments: [],
                 hasReturnDiff: false,
                 returnRiders: [],
               },
@@ -525,6 +545,12 @@ export function SimpleCarpoolEditorModal({
   }, [draftCars, teamEquipmentList]);
 
   const totalAssignedEquipments = assignmentLookup.equipmentCarNumById.size;
+  const totalAssignedCustomEquipments = useMemo(
+    () => draftCars.reduce((acc, c) => acc + c.customEquipments.length, 0),
+    [draftCars]
+  );
+  const totalAssignedAllEquipments =
+    totalAssignedEquipments + totalAssignedCustomEquipments;
 
   const unassignedHeavyEquipments = useMemo(
     () =>
@@ -597,6 +623,7 @@ export function SimpleCarpoolEditorModal({
             isBus: Boolean(preferredCar?.isBus),
             riders: [],
             equipmentIds: [],
+            customEquipments: [],
             hasReturnDiff: false,
             returnRiders: [],
           },
@@ -642,6 +669,7 @@ export function SimpleCarpoolEditorModal({
               isBus: Boolean(sharedCar.isBus),
               riders: [],
               equipmentIds: [],
+              customEquipments: [],
               hasReturnDiff: false,
               returnRiders: [],
             },
@@ -661,6 +689,12 @@ export function SimpleCarpoolEditorModal({
     setOpenPickerCarKey((prev) => (prev === localKey ? null : prev));
     setOpenEquipCarKey((prev) => (prev === localKey ? null : prev));
     setOpenReturnPickerCarKey((prev) => (prev === localKey ? null : prev));
+    setCustomEquipDraftByCarKey((prev) => {
+      if (!(localKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[localKey];
+      return next;
+    });
   }, []);
 
   const handleDriverChange = useCallback(
@@ -966,7 +1000,7 @@ export function SimpleCarpoolEditorModal({
     toast.success(`${addedCount}点の常設・担当道具を該当号車へセットしました！`);
   }, [draftCars, teamEquipmentList]);
 
-  // 🔄 前回の配車データから道具割当を引き継ぐ（車両/運転手一致 ➔ 残りはスマート自動配分）
+  // 🔄 前回の配車データから道具割当を引き継ぐ（車両/運転手一致 ➔ 残りはスマート自動配分 + 自由入力道具引継）
   const handleRestorePreviousEquipments = useCallback(() => {
     const snapshot = ctx?.previousEquipmentSnapshot;
     if (!snapshot || snapshot.cars.length === 0) {
@@ -978,11 +1012,17 @@ export function SimpleCarpoolEditorModal({
       return;
     }
 
-    const step1 = applyPreviousCarpoolEquipments({
-      slots: draftCars.map(toCalcCarSlot),
-      previousCars: snapshot.cars,
-      validEquipmentIds: validEquipmentIdSet,
-    });
+    const hasTeamEquipments = teamEquipmentList.length > 0;
+    const step1 = hasTeamEquipments
+      ? applyPreviousCarpoolEquipments({
+          slots: draftCars.map(toCalcCarSlot),
+          previousCars: snapshot.cars,
+          validEquipmentIds: validEquipmentIdSet,
+        })
+      : {
+          equipmentIdsBySlotKey: new Map<string, string[]>(),
+          restoredCount: 0,
+        };
 
     const intermediateSlots: CarSlotForEquipmentCalc[] = draftCars.map((s) => ({
       ...toCalcCarSlot(s),
@@ -990,21 +1030,41 @@ export function SimpleCarpoolEditorModal({
         step1.equipmentIdsBySlotKey.get(s.localKey) || [...s.equipmentIds],
     }));
 
-    const allPrevIds = Array.from(
-      new Set(
-        snapshot.cars
-          .flatMap((c) => c.equipmentIds)
-          .filter((id) => validEquipmentIdSet.has(id))
-      )
-    );
+    const allPrevIds = hasTeamEquipments
+      ? Array.from(
+          new Set(
+            snapshot.cars
+              .flatMap((c) => c.equipmentIds)
+              .filter((id) => validEquipmentIdSet.has(id))
+          )
+        )
+      : [];
 
-    const step2 = distributeEquipmentsAcrossCarSlots({
-      targetEquipmentIds: allPrevIds,
-      slots: intermediateSlots,
-      equipments: teamEquipmentList,
+    const step2 =
+      allPrevIds.length > 0
+        ? distributeEquipmentsAcrossCarSlots({
+            targetEquipmentIds: allPrevIds,
+            slots: intermediateSlots,
+            equipments: teamEquipmentList,
+          })
+        : {
+            equipmentIdsBySlotKey: new Map<string, string[]>(),
+            newlyPlacedCount: 0,
+          };
+
+    const customStep = applyPreviousCarpoolCustomEquipments({
+      slots: draftCars.map((s) => ({
+        localKey: s.localKey,
+        carId: s.carId,
+        driverMemberId: s.driverMemberId,
+        isCargo: s.isCargo,
+        customEquipments: s.customEquipments,
+      })),
+      previousCars: snapshot.cars,
     });
 
-    const totalPlaced = step1.restoredCount + step2.newlyPlacedCount;
+    const masterPlaced = step1.restoredCount + step2.newlyPlacedCount;
+    const totalPlaced = masterPlaced + customStep.restoredCount;
     if (totalPlaced === 0) {
       toast.info("前回の配車で使用した道具はすべて積載済みです");
       return;
@@ -1014,7 +1074,12 @@ export function SimpleCarpoolEditorModal({
       prev.map((slot) => ({
         ...slot,
         equipmentIds:
-          step2.equipmentIdsBySlotKey.get(slot.localKey) || slot.equipmentIds,
+          step2.equipmentIdsBySlotKey.get(slot.localKey) ||
+          step1.equipmentIdsBySlotKey.get(slot.localKey) ||
+          slot.equipmentIds,
+        customEquipments:
+          customStep.customEquipmentsBySlotKey.get(slot.localKey) ||
+          slot.customEquipments,
       }))
     );
     toast.success(
@@ -1027,16 +1092,100 @@ export function SimpleCarpoolEditorModal({
     teamEquipmentList,
   ]);
 
-  // 🧹 全号車の道具割当を一括クリア
+  // 🧹 全号車の道具割当（マスタ道具・自由入力道具）を一括クリア
   const handleClearAllEquipments = useCallback(() => {
     setDraftCars((prev) =>
       prev.map((slot) =>
-        slot.equipmentIds.length > 0 ? { ...slot, equipmentIds: [] } : slot
+        slot.equipmentIds.length > 0 || slot.customEquipments.length > 0
+          ? { ...slot, equipmentIds: [], customEquipments: [] }
+          : slot
       )
     );
+    setCustomEquipDraftByCarKey({});
     setIsSavingSetOpen(false);
     toast.info("全号車の道具割当をクリアしました");
   }, []);
+
+  // ✏️ 自由入力で車両へ道具を追加（カンマ・読点「、」区切りで一括追加対応）
+  const handleAddCustomEquipmentsToSlot = useCallback(
+    (localKey: string, targetCarNum: number) => {
+      const rawDraft = customEquipDraftByCarKey[localKey] || "";
+      const targetSlot = draftCars.find((s) => s.localKey === localKey);
+      if (!targetSlot) return;
+
+      const merged = mergeCustomEquipmentNamesIntoList(
+        targetSlot.customEquipments,
+        rawDraft
+      );
+      if (
+        merged.addedItems.length === 0 &&
+        merged.skippedDuplicateNames.length === 0 &&
+        !merged.hitLimit
+      ) {
+        toast.info("追加する道具名を入力してください");
+        return;
+      }
+
+      if (merged.addedItems.length > 0) {
+        setDraftCars((prev) =>
+          prev.map((slot) =>
+            slot.localKey === localKey
+              ? { ...slot, customEquipments: merged.nextItems }
+              : slot
+          )
+        );
+      }
+
+      setCustomEquipDraftByCarKey((prev) => {
+        if (!(localKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[localKey];
+        return next;
+      });
+
+      if (merged.addedItems.length > 0) {
+        if (merged.hitLimit) {
+          toast.info(
+            `${targetCarNum}号車に${merged.addedItems.length}点追加しました（自由入力の上限${MAX_CUSTOM_EQUIPMENTS_PER_CAR}点に達しました）`
+          );
+        } else {
+          toast.success(
+            `${targetCarNum}号車に「${merged.addedItems
+              .map((i) => i.name)
+              .join("・")}」を追加しました`
+          );
+        }
+      } else if (merged.hitLimit) {
+        toast.error(
+          `自由入力の道具は1台につき${MAX_CUSTOM_EQUIPMENTS_PER_CAR}点まで追加できます`
+        );
+      } else if (merged.skippedDuplicateNames.length > 0) {
+        toast.info(
+          `「${merged.skippedDuplicateNames.join("・")}」は既にこの号車に追加済みです`
+        );
+      }
+    },
+    [customEquipDraftByCarKey, draftCars]
+  );
+
+  // ✕ 自由入力道具チップの削除
+  const handleRemoveCustomEquipmentFromSlot = useCallback(
+    (localKey: string, customEqId: string) => {
+      setDraftCars((prev) =>
+        prev.map((slot) =>
+          slot.localKey === localKey
+            ? {
+                ...slot,
+                customEquipments: slot.customEquipments.filter(
+                  (item) => item.id !== customEqId
+                ),
+              }
+            : slot
+        )
+      );
+    },
+    []
+  );
 
   // 💾 現在積載中の道具の組み合わせをマイセットとして即保存
   const handleSaveCurrentAsSet = useCallback(async () => {
@@ -1250,6 +1399,25 @@ export function SimpleCarpoolEditorModal({
 
     setIsSaving(true);
     try {
+      let didFlushAnyCustom = false;
+      const flushedDraftCars = draftCars.map((slot) => {
+        const pendingText = customEquipDraftByCarKey[slot.localKey] || "";
+        if (!pendingText.trim()) return slot;
+        const merged = mergeCustomEquipmentNamesIntoList(
+          slot.customEquipments,
+          pendingText
+        );
+        if (merged.addedItems.length > 0) {
+          didFlushAnyCustom = true;
+          return { ...slot, customEquipments: merged.nextItems };
+        }
+        return slot;
+      });
+      if (didFlushAnyCustom) {
+        setDraftCars(flushedDraftCars);
+        setCustomEquipDraftByCarKey({});
+      }
+
       const sanitizedRoute = sanitizeCarpoolRouteConfig(routeConfig);
       const payload: SimpleCarpoolSavePayload = {
         teamId: teamId || "demo-team",
@@ -1272,7 +1440,7 @@ export function SimpleCarpoolEditorModal({
               }
             : undefined,
         routeConfig: sanitizedRoute,
-        cars: draftCars.map((slot) => ({
+        cars: flushedDraftCars.map((slot) => ({
           id: slot.existingCarpoolId,
           driverMemberId: slot.driverMemberId,
           customDriverName: slot.customDriverName.trim() || undefined,
@@ -1288,6 +1456,12 @@ export function SimpleCarpoolEditorModal({
             ? slot.returnRiders.map(({ type, id }) => ({ type, id }))
             : undefined,
           equipmentIds: slot.equipmentIds,
+          customEquipments: slot.customEquipments.map((item) => ({
+            id: item.id,
+            name: item.name,
+            quantity: item.quantity,
+            status: item.status,
+          })),
         })),
       };
 
@@ -1318,7 +1492,7 @@ export function SimpleCarpoolEditorModal({
       invalidateLiffApiCache("/api/liff/matches", { clearLastKnownGood: true });
       invalidateLiffApiCache();
       toast.success(
-        `配車表（${json.savedCount ?? draftCars.length}台）を保存しました！`
+        `配車表（${json.savedCount ?? flushedDraftCars.length}台）を保存しました！`
       );
       onSaved(json.eventId || selectedEventId);
     } catch {
@@ -1335,6 +1509,7 @@ export function SimpleCarpoolEditorModal({
     notesInput,
     routeConfig,
     draftCars,
+    customEquipDraftByCarKey,
     teamId,
     onSaved,
   ]);
@@ -1566,36 +1741,57 @@ export function SimpleCarpoolEditorModal({
               </section>
 
               {/* ==================== 2.5 道具セット一括配分 ＆ 時短割当バー ==================== */}
-              {teamEquipmentList.length > 0 && draftCars.length > 0 && (
-                <section className="rounded-2xl border border-border bg-card shadow-2xs overflow-hidden">
-                  <div className="px-3.5 py-2 bg-[#0f172a] text-white border-b-[3px] border-amber-500 flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <Package className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      <span className="text-xs font-black">
-                        道具セット一括配分
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700 text-[10px] font-black tabular-nums">
-                        積載 {totalAssignedEquipments}/{teamEquipmentList.length}
-                      </span>
-                    </div>
+              {draftCars.length > 0 &&
+                (teamEquipmentList.length > 0 ||
+                  Boolean(ctx?.previousEquipmentSnapshot) ||
+                  totalAssignedCustomEquipments > 0) && (
+                  <section className="rounded-2xl border border-border bg-card shadow-2xs overflow-hidden">
+                    <div className="px-3.5 py-2 bg-[#0f172a] text-white border-b-[3px] border-amber-500 flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <Package className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span className="text-xs font-black">
+                          {teamEquipmentList.length > 0
+                            ? "道具セット一括配分"
+                            : "積載道具（自由入力・履歴引継）"}
+                        </span>
+                        {teamEquipmentList.length > 0 ? (
+                          <>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700 text-[10px] font-black tabular-nums">
+                              積載 {totalAssignedEquipments}/
+                              {teamEquipmentList.length}
+                            </span>
+                            {totalAssignedCustomEquipments > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-teal-500 text-slate-950 text-[10px] font-black tabular-nums">
+                                自由入力 {totalAssignedCustomEquipments}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-teal-500 text-slate-950 text-[10px] font-black tabular-nums">
+                            自由入力 {totalAssignedCustomEquipments}点
+                          </span>
+                        )}
+                      </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {totalAssignedEquipments > 0 && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setIsSavingSetOpen((prev) => !prev)
-                            }
-                            className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                              isSavingSetOpen
-                                ? "bg-amber-400 text-slate-950"
-                                : "bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700"
-                            }`}
-                          >
-                            <BookmarkPlus className="w-3 h-3" />
-                            <span>今の道具をセット保存</span>
-                          </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {totalAssignedEquipments > 0 &&
+                          teamEquipmentList.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setIsSavingSetOpen((prev) => !prev)
+                              }
+                              className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                isSavingSetOpen
+                                  ? "bg-amber-400 text-slate-950"
+                                  : "bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700"
+                              }`}
+                            >
+                              <BookmarkPlus className="w-3 h-3" />
+                              <span>今の道具をセット保存</span>
+                            </button>
+                          )}
+                        {totalAssignedAllEquipments > 0 && (
                           <button
                             type="button"
                             onClick={handleClearAllEquipments}
@@ -1603,167 +1799,177 @@ export function SimpleCarpoolEditorModal({
                           >
                             全解除
                           </button>
-                        </>
-                      )}
-                      <Link
-                        href="/liff/admin/equipments"
-                        onClick={onClose}
-                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-black inline-flex items-center gap-1"
-                      >
-                        <span>セット管理</span>
-                        <ExternalLink className="w-2.5 h-2.5" />
-                      </Link>
-                    </div>
-                  </div>
-
-                  {/* 現在積載中の道具をマイセットとして即保存するドロワー */}
-                  {isSavingSetOpen && totalAssignedEquipments > 0 && (
-                    <div className="p-3 bg-amber-500/10 border-b border-border space-y-2 text-xs">
-                      <p className="text-[11px] font-black text-foreground">
-                        現在積載中の道具（{totalAssignedEquipments}
-                        品目）をマイセットとして保存します
-                      </p>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={quickSetName}
-                          onChange={(e) => setQuickSetName(e.target.value)}
-                          placeholder="例: 硬式戦セット / OP戦セット"
-                          maxLength={40}
-                          className="flex-1 h-9 px-3 rounded-xl border border-border bg-card text-foreground text-xs font-bold"
-                        />
-                        <button
-                          type="button"
-                          disabled={isSavingQuickSet}
-                          onClick={() => void handleSaveCurrentAsSet()}
-                          className="h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
-                        >
-                          {isSavingQuickSet ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Check className="w-3.5 h-3.5" />
-                          )}
-                          <span>保存</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setIsSavingSetOpen(false)}
-                          className="h-9 px-2.5 rounded-xl border border-border bg-card text-muted-foreground text-xs font-bold shrink-0 cursor-pointer"
-                        >
-                          閉じる
-                        </button>
+                        )}
+                        {teamEquipmentList.length > 0 && (
+                          <Link
+                            href="/liff/admin/equipments"
+                            onClick={onClose}
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-black inline-flex items-center gap-1"
+                          >
+                            <span>セット管理</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </Link>
+                        )}
                       </div>
                     </div>
-                  )}
 
-                  <div className="p-3 space-y-2.5 text-xs">
-                    {orderedEquipmentSets.length > 0 ? (
-                      <div className="space-y-1.5">
-                        <p className="text-[11px] font-bold text-muted-foreground">
-                          セットをタップすると、道具車・常設車・空席バランスに合わせて全号車へ自動振り分けします
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {orderedEquipmentSets.map((setObj) => {
-                            const validIds = setObj.equipmentIds.filter((id) =>
-                              validEquipmentIdSet.has(id)
-                            );
-                            const isFullyApplied =
-                              validIds.length > 0 &&
-                              validIds.every((id) =>
-                                assignmentLookup.equipmentCarNumById.has(id)
-                              );
-                            const isRecommended = recommendedSetIds.has(
-                              setObj.id
-                            );
-                            const catMeta = getEquipmentSetCategoryMeta(
-                              setObj.category
-                            );
-                            const iconEmoji =
-                              catMeta.shortBadge.split(" ")[0] || "📦";
-
-                            return (
-                              <button
-                                key={setObj.id}
-                                type="button"
-                                onClick={() => handleSmartApplySet(setObj)}
-                                className={`px-2.5 py-1.5 rounded-xl border text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                                  isFullyApplied
-                                    ? "bg-amber-500 text-slate-950 border-amber-600 shadow-2xs"
-                                    : isRecommended
-                                    ? "bg-[#0f172a] hover:bg-slate-800 text-white border-[#0f172a]"
-                                    : "bg-muted hover:bg-muted/80 text-foreground border-border"
-                                }`}
-                              >
-                                <span>{iconEmoji}</span>
-                                <span>
-                                  {setObj.name}（{validIds.length}）
-                                </span>
-                                {isFullyApplied ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-slate-950 text-amber-300 text-[10px] font-black inline-flex items-center gap-0.5">
-                                    <Check className="w-2.5 h-2.5" />
-                                    <span>適用中</span>
-                                  </span>
-                                ) : isRecommended ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-black">
-                                    おすすめ
-                                  </span>
-                                ) : null}
-                              </button>
-                            );
-                          })}
+                    {/* 現在積載中の道具をマイセットとして即保存するドロワー */}
+                    {isSavingSetOpen &&
+                      totalAssignedEquipments > 0 &&
+                      teamEquipmentList.length > 0 && (
+                        <div className="p-3 bg-amber-500/10 border-b border-border space-y-2 text-xs">
+                          <p className="text-[11px] font-black text-foreground">
+                            現在積載中の道具（{totalAssignedEquipments}
+                            品目）をマイセットとして保存します
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={quickSetName}
+                              onChange={(e) => setQuickSetName(e.target.value)}
+                              placeholder="例: 硬式戦セット / OP戦セット"
+                              maxLength={40}
+                              className="flex-1 h-9 px-3 rounded-xl border border-border bg-card text-foreground text-xs font-bold"
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingQuickSet}
+                              onClick={() => void handleSaveCurrentAsSet()}
+                              className="h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
+                            >
+                              {isSavingQuickSet ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" />
+                              )}
+                              <span>保存</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsSavingSetOpen(false)}
+                              className="h-9 px-2.5 rounded-xl border border-border bg-card text-muted-foreground text-xs font-bold shrink-0 cursor-pointer"
+                            >
+                              閉じる
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-muted/60 border border-border">
-                        <span className="text-[11px] font-bold text-muted-foreground">
-                          硬式戦セット・OP戦セット等を作成すると1タップで道具配分できます
-                        </span>
-                        <Link
-                          href="/liff/admin/equipments"
-                          onClick={onClose}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#0f172a] text-white text-[11px] font-black inline-flex items-center gap-1 shrink-0"
-                        >
-                          <span>＋ セット作成</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </Link>
-                      </div>
-                    )}
+                      )}
 
-                    {(ctx?.previousEquipmentSnapshot ||
-                      pendingDefaultEquipCount > 0) && (
-                      <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border">
-                        {ctx?.previousEquipmentSnapshot && (
-                          <button
-                            type="button"
-                            onClick={handleRestorePreviousEquipments}
-                            className="px-2.5 py-1.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                            <span className="truncate max-w-[230px]">
-                              前回（{ctx.previousEquipmentSnapshot.dateLabel}{" "}
-                              {ctx.previousEquipmentSnapshot.eventTitle}
-                              ）の道具を引継
+                    <div className="p-3 space-y-2.5 text-xs">
+                      {teamEquipmentList.length > 0 &&
+                        (orderedEquipmentSets.length > 0 ? (
+                          <div className="space-y-1.5">
+                            <p className="text-[11px] font-bold text-muted-foreground">
+                              セットをタップすると、道具車・常設車・空席バランスに合わせて全号車へ自動振り分けします
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {orderedEquipmentSets.map((setObj) => {
+                                const validIds = setObj.equipmentIds.filter(
+                                  (id) => validEquipmentIdSet.has(id)
+                                );
+                                const isFullyApplied =
+                                  validIds.length > 0 &&
+                                  validIds.every((id) =>
+                                    assignmentLookup.equipmentCarNumById.has(id)
+                                  );
+                                const isRecommended = recommendedSetIds.has(
+                                  setObj.id
+                                );
+                                const catMeta = getEquipmentSetCategoryMeta(
+                                  setObj.category
+                                );
+                                const iconEmoji =
+                                  catMeta.shortBadge.split(" ")[0] || "📦";
+
+                                return (
+                                  <button
+                                    key={setObj.id}
+                                    type="button"
+                                    onClick={() => handleSmartApplySet(setObj)}
+                                    className={`px-2.5 py-1.5 rounded-xl border text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                      isFullyApplied
+                                        ? "bg-amber-500 text-slate-950 border-amber-600 shadow-2xs"
+                                        : isRecommended
+                                        ? "bg-[#0f172a] hover:bg-slate-800 text-white border-[#0f172a]"
+                                        : "bg-muted hover:bg-muted/80 text-foreground border-border"
+                                    }`}
+                                  >
+                                    <span>{iconEmoji}</span>
+                                    <span>
+                                      {setObj.name}（{validIds.length}）
+                                    </span>
+                                    {isFullyApplied ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-950 text-amber-300 text-[10px] font-black inline-flex items-center gap-0.5">
+                                        <Check className="w-2.5 h-2.5" />
+                                        <span>適用中</span>
+                                      </span>
+                                    ) : isRecommended ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-black">
+                                        おすすめ
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-muted/60 border border-border">
+                            <span className="text-[11px] font-bold text-muted-foreground">
+                              硬式戦セット・OP戦セット等を作成すると1タップで道具配分できます
                             </span>
-                          </button>
-                        )}
-                        {pendingDefaultEquipCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={handleApplyDefaultEquipments}
-                            className="px-2.5 py-1.5 rounded-xl border border-teal-600/35 bg-teal-500/10 hover:bg-teal-500/20 text-teal-900 dark:text-teal-200 text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <Sparkles className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                            <span>
-                              常設・担当車へ自動セット（+
-                              {pendingDefaultEquipCount}点）
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </section>
-              )}
+                            <Link
+                              href="/liff/admin/equipments"
+                              onClick={onClose}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0f172a] text-white text-[11px] font-black inline-flex items-center gap-1 shrink-0"
+                            >
+                              <span>＋ セット作成</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </Link>
+                          </div>
+                        ))}
+
+                      {(ctx?.previousEquipmentSnapshot ||
+                        pendingDefaultEquipCount > 0) && (
+                        <div
+                          className={`flex flex-wrap gap-1.5 ${
+                            teamEquipmentList.length > 0
+                              ? "pt-1 border-t border-border"
+                              : ""
+                          }`}
+                        >
+                          {ctx?.previousEquipmentSnapshot && (
+                            <button
+                              type="button"
+                              onClick={handleRestorePreviousEquipments}
+                              className="px-2.5 py-1.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                              <span className="truncate max-w-[230px]">
+                                前回（{ctx.previousEquipmentSnapshot.dateLabel}{" "}
+                                {ctx.previousEquipmentSnapshot.eventTitle}
+                                ）の道具を引継
+                              </span>
+                            </button>
+                          )}
+                          {pendingDefaultEquipCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleApplyDefaultEquipments}
+                              className="px-2.5 py-1.5 rounded-xl border border-teal-600/35 bg-teal-500/10 hover:bg-teal-500/20 text-teal-900 dark:text-teal-200 text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                              <span>
+                                常設・担当車へ自動セット（+
+                                {pendingDefaultEquipCount}点）
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                )}
 
               {/* ==================== 3. 各号車スロット（1号車〜N号車） ==================== */}
               <div className="space-y-3">
@@ -2439,266 +2645,394 @@ export function SimpleCarpoolEditorModal({
                         </div>
 
                         {/* ==================== 📦 積載する道具・備品ピッカー ==================== */}
-                        <div
-                          className={
-                            slot.isCargo
-                              ? "p-2.5 rounded-xl border-2 border-amber-500/50 bg-amber-500/10 space-y-2"
-                              : "pt-2 border-t border-border space-y-2"
-                          }
-                        >
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="flex items-center gap-1.5">
-                              <Package
-                                className={`w-3.5 h-3.5 shrink-0 ${
-                                  slot.isCargo
-                                    ? "text-amber-700 dark:text-amber-300"
-                                    : "text-muted-foreground"
-                                }`}
-                              />
-                              <span
-                                className={`text-[11px] font-black ${
-                                  slot.isCargo
-                                    ? "text-amber-900 dark:text-amber-200"
-                                    : "text-muted-foreground"
-                                }`}
-                              >
-                                📦 積載する道具・備品（{slot.equipmentIds.length}点）
-                              </span>
-                            </div>
+                        {(() => {
+                          const slotEquipTotal =
+                            slot.equipmentIds.length +
+                            slot.customEquipments.length;
+                          const draftCustomText =
+                            customEquipDraftByCarKey[slot.localKey] || "";
 
-                            {slot.isCargo ? (
-                              teamEquipmentList.length > 0 && (
-                                <button
-                                  type="button"
-                                  disabled={unassignedHeavyEquipments.length === 0}
-                                  onClick={() =>
-                                    handleBulkAssignHeavyEquipments(
-                                      slot.localKey,
-                                      carNumber
-                                    )
-                                  }
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-black inline-flex items-center gap-1 transition-colors ${
-                                    unassignedHeavyEquipments.length > 0
-                                      ? "bg-amber-500 hover:bg-amber-600 text-slate-950 cursor-pointer shadow-2xs"
-                                      : "bg-muted text-muted-foreground border border-border opacity-70 cursor-not-allowed"
-                                  }`}
-                                >
-                                  <Sparkles className="w-3 h-3 shrink-0" />
-                                  <span>
-                                    {unassignedHeavyEquipments.length > 0
-                                      ? `推奨重量物を一括セット（${unassignedHeavyEquipments.length}点）`
-                                      : "推奨重量物は割当済"}
-                                  </span>
-                                </button>
-                              )
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setOpenEquipCarKey((prev) =>
-                                    prev === slot.localKey ? null : slot.localKey
-                                  )
-                                }
-                                className="px-2.5 py-1 rounded-lg border border-border bg-muted hover:bg-muted/80 text-foreground text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <span>
-                                  {openEquipCarKey === slot.localKey
-                                    ? "道具リストを閉じる"
-                                    : "道具を分担・選択"}
-                                </span>
-                                {openEquipCarKey === slot.localKey ? (
-                                  <ChevronUp className="w-3 h-3" />
-                                ) : (
-                                  <ChevronDown className="w-3 h-3" />
-                                )}
-                              </button>
-                            )}
-                          </div>
+                          const freeTextEditorBlock = (
+                            <div className="space-y-2">
+                              <div className="space-y-1">
+                                <label className="block text-[11px] font-black text-foreground">
+                                  自由入力で道具を追加（カンマ・読点「、」で複数まとめて追加可）
+                                </label>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={draftCustomText}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setCustomEquipDraftByCarKey((prev) => ({
+                                        ...prev,
+                                        [slot.localKey]: val,
+                                      }));
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (
+                                        e.key === "Enter" &&
+                                        !e.nativeEvent.isComposing
+                                      ) {
+                                        e.preventDefault();
+                                        handleAddCustomEquipmentsToSlot(
+                                          slot.localKey,
+                                          carNumber
+                                        );
+                                      }
+                                    }}
+                                    maxLength={200}
+                                    placeholder="例: クーラーボックス、氷、審判着"
+                                    className="flex-1 min-w-0 h-9 px-3 rounded-xl border border-border bg-card text-foreground text-xs font-bold"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAddCustomEquipmentsToSlot(
+                                        slot.localKey,
+                                        carNumber
+                                      )
+                                    }
+                                    className="h-9 px-3 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-black inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>追加</span>
+                                  </button>
+                                </div>
+                              </div>
 
-                          {/* 通常車でパネル閉じている場合でも選択済み道具チップを表示 */}
-                          {!slot.isCargo &&
-                            openEquipCarKey !== slot.localKey &&
-                            slot.equipmentIds.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5">
-                                {slot.equipmentIds.map((eqId) => {
-                                  const eqObj = equipmentById.get(eqId);
-                                  if (!eqObj) return null;
-                                  return (
+                              {slot.customEquipments.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {slot.customEquipments.map((item) => (
                                     <button
-                                      key={eqId}
+                                      key={item.id}
                                       type="button"
                                       onClick={() =>
-                                        handleToggleEquipmentInSlot(
+                                        handleRemoveCustomEquipmentFromSlot(
                                           slot.localKey,
-                                          carNumber,
-                                          eqObj
+                                          item.id
                                         )
                                       }
-                                      className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-900 dark:text-amber-200 border border-amber-500/35 text-xs font-black inline-flex items-center gap-1 cursor-pointer"
+                                      className="px-2.5 py-1 rounded-lg bg-teal-500/12 text-teal-900 dark:text-teal-200 border border-teal-600/35 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
                                     >
+                                      <span className="px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-[9.5px] font-black shrink-0">
+                                        手入力
+                                      </span>
                                       <span>
-                                        {eqObj.name}
-                                        {eqObj.quantity > 1
-                                          ? ` ×${eqObj.quantity}`
+                                        {item.name}
+                                        {item.quantity > 1
+                                          ? ` ×${item.quantity}`
                                           : ""}
                                       </span>
                                       <X className="w-3 h-3 opacity-70" />
                                     </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                          {/* 道具選択パネル（道具車は常時展開、通常車は開閉式） */}
-                          {(slot.isCargo || openEquipCarKey === slot.localKey) && (
-                            <div className="space-y-1.5">
-                              {teamEquipmentList.length === 0 ? (
-                                <div className="p-2.5 rounded-xl bg-card border border-border flex items-center justify-between gap-2">
-                                  <span className="text-[11px] font-bold text-muted-foreground">
-                                    道具マスタ未登録（共有道具を登録すると1タップで積載割当できます）
-                                  </span>
-                                  <Link
-                                    href="/liff/admin/equipments"
-                                    onClick={onClose}
-                                    className="px-2.5 py-1.5 rounded-lg bg-[#0f172a] text-white text-[11px] font-black inline-flex items-center gap-1 shrink-0"
-                                  >
-                                    <span>道具マスタ登録</span>
-                                    <ExternalLink className="w-3 h-3" />
-                                  </Link>
+                                  ))}
                                 </div>
-                              ) : (
-                                <div className="space-y-2">
-                                  {orderedEquipmentSets.length > 0 && (
-                                    <div className="flex items-center gap-1.5 flex-wrap pb-1 border-b border-border">
-                                      <span className="text-[10px] font-black text-muted-foreground inline-flex items-center gap-1 shrink-0">
-                                        <Layers className="w-3 h-3 text-amber-600" />
-                                        <span>この車にセット積載:</span>
-                                      </span>
-                                      {orderedEquipmentSets.map((setObj) => {
-                                        const validIds =
-                                          setObj.equipmentIds.filter((id) =>
-                                            validEquipmentIdSet.has(id)
-                                          );
-                                        if (validIds.length === 0) return null;
-                                        const allInThisSlot = validIds.every(
-                                          (id) =>
-                                            slot.equipmentIds.includes(id)
-                                        );
-                                        return (
-                                          <button
-                                            key={setObj.id}
-                                            type="button"
-                                            onClick={() =>
-                                              handleAssignSetToSingleCar(
-                                                slot.localKey,
-                                                carNumber,
-                                                setObj
-                                              )
-                                            }
-                                            className={`px-2 py-0.5 rounded-lg border text-[11px] font-black inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                                              allInThisSlot
-                                                ? "bg-amber-500 text-slate-950 border-amber-600"
-                                                : "bg-card hover:bg-muted text-foreground border-border"
-                                            }`}
-                                          >
-                                            <span>
-                                              {allInThisSlot ? "✓ " : "＋ "}
-                                              {setObj.name}({validIds.length})
-                                            </span>
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
+                              )}
+                            </div>
+                          );
 
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
-                                    {teamEquipmentList.map((eq) => {
-                                      const assignedEqCarNum =
-                                        assignmentLookup.equipmentCarNumById.get(
-                                          eq.id
-                                        );
-                                      const inThisCar =
-                                        assignedEqCarNum === carNumber;
-                                      const inOtherCar = Boolean(
-                                        assignedEqCarNum &&
-                                          assignedEqCarNum !== carNumber
-                                      );
-                                      const isDefaultForThisCar = Boolean(
-                                        (eq.defaultCarId &&
-                                          slot.carId &&
-                                          eq.defaultCarId === slot.carId) ||
-                                          (eq.defaultMemberId &&
-                                            slot.driverMemberId &&
-                                            slot.driverMemberId !==
-                                              "__custom__" &&
-                                            eq.defaultMemberId ===
-                                              slot.driverMemberId)
-                                      );
+                          return (
+                            <div
+                              className={
+                                slot.isCargo
+                                  ? "p-2.5 rounded-xl border-2 border-amber-500/50 bg-amber-500/10 space-y-2"
+                                  : "pt-2 border-t border-border space-y-2"
+                              }
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-1.5">
+                                  <Package
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      slot.isCargo
+                                        ? "text-amber-700 dark:text-amber-300"
+                                        : "text-muted-foreground"
+                                    }`}
+                                  />
+                                  <span
+                                    className={`text-[11px] font-black ${
+                                      slot.isCargo
+                                        ? "text-amber-900 dark:text-amber-200"
+                                        : "text-muted-foreground"
+                                    }`}
+                                  >
+                                    📦 積載する道具・備品（{slotEquipTotal}点）
+                                  </span>
+                                </div>
+
+                                {slot.isCargo ? (
+                                  teamEquipmentList.length > 0 && (
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        unassignedHeavyEquipments.length === 0
+                                      }
+                                      onClick={() =>
+                                        handleBulkAssignHeavyEquipments(
+                                          slot.localKey,
+                                          carNumber
+                                        )
+                                      }
+                                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black inline-flex items-center gap-1 transition-colors ${
+                                        unassignedHeavyEquipments.length > 0
+                                          ? "bg-amber-500 hover:bg-amber-600 text-slate-950 cursor-pointer shadow-2xs"
+                                          : "bg-muted text-muted-foreground border border-border opacity-70 cursor-not-allowed"
+                                      }`}
+                                    >
+                                      <Sparkles className="w-3 h-3 shrink-0" />
+                                      <span>
+                                        {unassignedHeavyEquipments.length > 0
+                                          ? `推奨重量物を一括セット（${unassignedHeavyEquipments.length}点）`
+                                          : "推奨重量物は割当済"}
+                                      </span>
+                                    </button>
+                                  )
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setOpenEquipCarKey((prev) =>
+                                        prev === slot.localKey
+                                          ? null
+                                          : slot.localKey
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-border bg-muted hover:bg-muted/80 text-foreground text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <span>
+                                      {openEquipCarKey === slot.localKey
+                                        ? "道具パネルを閉じる"
+                                        : "道具を選択・入力"}
+                                    </span>
+                                    {openEquipCarKey === slot.localKey ? (
+                                      <ChevronUp className="w-3 h-3" />
+                                    ) : (
+                                      <ChevronDown className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* 通常車でパネル閉じている場合でも選択済み・手入力済み道具チップを表示 */}
+                              {!slot.isCargo &&
+                                openEquipCarKey !== slot.localKey &&
+                                slotEquipTotal > 0 && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {slot.equipmentIds.map((eqId) => {
+                                      const eqObj = equipmentById.get(eqId);
+                                      if (!eqObj) return null;
                                       return (
                                         <button
-                                          key={eq.id}
+                                          key={eqId}
                                           type="button"
                                           onClick={() =>
                                             handleToggleEquipmentInSlot(
                                               slot.localKey,
                                               carNumber,
-                                              eq
+                                              eqObj
                                             )
                                           }
-                                          className={`px-2.5 py-2 rounded-xl border text-left text-xs flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-                                            inThisCar
-                                              ? "bg-amber-500 text-slate-950 border-amber-500 font-black"
-                                              : inOtherCar
-                                              ? "bg-card/70 text-muted-foreground border-border hover:bg-muted/70 font-bold"
-                                              : "bg-card text-foreground border-border hover:bg-muted/60 font-bold"
-                                          }`}
+                                          className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-900 dark:text-amber-200 border border-amber-500/35 text-xs font-black inline-flex items-center gap-1 cursor-pointer"
                                         >
-                                          <div className="flex items-center gap-1.5 min-w-0">
-                                            <span className="truncate">
-                                              {eq.name}
-                                              {eq.quantity > 1
-                                                ? ` ×${eq.quantity}`
-                                                : ""}
-                                            </span>
-                                            {isDefaultForThisCar && (
-                                              <span
-                                                className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${
-                                                  inThisCar
-                                                    ? "bg-slate-950 text-teal-300"
-                                                    : "bg-teal-500/15 text-teal-800 dark:text-teal-300"
-                                                }`}
-                                              >
-                                                常設
-                                              </span>
-                                            )}
-                                            {eq.isHeavy && (
-                                              <span
-                                                className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${
-                                                  inThisCar
-                                                    ? "bg-slate-950 text-amber-300"
-                                                    : "bg-amber-500/20 text-amber-800 dark:text-amber-300"
-                                                }`}
-                                              >
-                                                重量
-                                              </span>
-                                            )}
-                                          </div>
-                                          {inThisCar ? (
-                                            <Check className="w-3.5 h-3.5 shrink-0" />
-                                          ) : inOtherCar ? (
-                                            <span className="px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border text-[10px] font-black shrink-0">
-                                              {assignedEqCarNum}号車に積載
-                                            </span>
-                                          ) : null}
+                                          <span>
+                                            {eqObj.name}
+                                            {eqObj.quantity > 1
+                                              ? ` ×${eqObj.quantity}`
+                                              : ""}
+                                          </span>
+                                          <X className="w-3 h-3 opacity-70" />
                                         </button>
                                       );
                                     })}
+                                    {slot.customEquipments.map((item) => (
+                                      <button
+                                        key={item.id}
+                                        type="button"
+                                        onClick={() =>
+                                          handleRemoveCustomEquipmentFromSlot(
+                                            slot.localKey,
+                                            item.id
+                                          )
+                                        }
+                                        className="px-2.5 py-1 rounded-lg bg-teal-500/12 text-teal-900 dark:text-teal-200 border border-teal-600/35 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                                      >
+                                        <span className="px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-[9.5px] font-black shrink-0">
+                                          手入力
+                                        </span>
+                                        <span>
+                                          {item.name}
+                                          {item.quantity > 1
+                                            ? ` ×${item.quantity}`
+                                            : ""}
+                                        </span>
+                                        <X className="w-3 h-3 opacity-70" />
+                                      </button>
+                                    ))}
                                   </div>
+                                )}
+
+                              {/* 道具選択・自由入力パネル（道具車は常時展開、通常車は開閉式） */}
+                              {(slot.isCargo ||
+                                openEquipCarKey === slot.localKey) && (
+                                <div className="space-y-2.5">
+                                  {teamEquipmentList.length === 0 ? (
+                                    <div className="space-y-2">
+                                      {freeTextEditorBlock}
+                                      <div className="p-2.5 rounded-xl bg-card border border-border flex items-center justify-between gap-2">
+                                        <span className="text-[11px] font-bold text-muted-foreground">
+                                          よく使う道具は道具マスタ登録すると1タップで選択できます
+                                        </span>
+                                        <Link
+                                          href="/liff/admin/equipments"
+                                          onClick={onClose}
+                                          className="px-2.5 py-1.5 rounded-lg bg-[#0f172a] text-white text-[11px] font-black inline-flex items-center gap-1 shrink-0"
+                                        >
+                                          <span>道具マスタ登録</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </Link>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-2">
+                                      {orderedEquipmentSets.length > 0 && (
+                                        <div className="flex items-center gap-1.5 flex-wrap pb-1 border-b border-border">
+                                          <span className="text-[10px] font-black text-muted-foreground inline-flex items-center gap-1 shrink-0">
+                                            <Layers className="w-3 h-3 text-amber-600" />
+                                            <span>この車にセット積載:</span>
+                                          </span>
+                                          {orderedEquipmentSets.map((setObj) => {
+                                            const validIds =
+                                              setObj.equipmentIds.filter((id) =>
+                                                validEquipmentIdSet.has(id)
+                                              );
+                                            if (validIds.length === 0)
+                                              return null;
+                                            const allInThisSlot =
+                                              validIds.every((id) =>
+                                                slot.equipmentIds.includes(id)
+                                              );
+                                            return (
+                                              <button
+                                                key={setObj.id}
+                                                type="button"
+                                                onClick={() =>
+                                                  handleAssignSetToSingleCar(
+                                                    slot.localKey,
+                                                    carNumber,
+                                                    setObj
+                                                  )
+                                                }
+                                                className={`px-2 py-0.5 rounded-lg border text-[11px] font-black inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                                  allInThisSlot
+                                                    ? "bg-amber-500 text-slate-950 border-amber-600"
+                                                    : "bg-card hover:bg-muted text-foreground border-border"
+                                                }`}
+                                              >
+                                                <span>
+                                                  {allInThisSlot ? "✓ " : "＋ "}
+                                                  {setObj.name}({validIds.length}
+                                                  )
+                                                </span>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                                        {teamEquipmentList.map((eq) => {
+                                          const assignedEqCarNum =
+                                            assignmentLookup.equipmentCarNumById.get(
+                                              eq.id
+                                            );
+                                          const inThisCar =
+                                            assignedEqCarNum === carNumber;
+                                          const inOtherCar = Boolean(
+                                            assignedEqCarNum &&
+                                              assignedEqCarNum !== carNumber
+                                          );
+                                          const isDefaultForThisCar = Boolean(
+                                            (eq.defaultCarId &&
+                                              slot.carId &&
+                                              eq.defaultCarId === slot.carId) ||
+                                              (eq.defaultMemberId &&
+                                                slot.driverMemberId &&
+                                                slot.driverMemberId !==
+                                                  "__custom__" &&
+                                                eq.defaultMemberId ===
+                                                  slot.driverMemberId)
+                                          );
+                                          return (
+                                            <button
+                                              key={eq.id}
+                                              type="button"
+                                              onClick={() =>
+                                                handleToggleEquipmentInSlot(
+                                                  slot.localKey,
+                                                  carNumber,
+                                                  eq
+                                                )
+                                              }
+                                              className={`px-2.5 py-2 rounded-xl border text-left text-xs flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                                                inThisCar
+                                                  ? "bg-amber-500 text-slate-950 border-amber-500 font-black"
+                                                  : inOtherCar
+                                                  ? "bg-card/70 text-muted-foreground border-border hover:bg-muted/70 font-bold"
+                                                  : "bg-card text-foreground border-border hover:bg-muted/60 font-bold"
+                                              }`}
+                                            >
+                                              <div className="flex items-center gap-1.5 min-w-0">
+                                                <span className="truncate">
+                                                  {eq.name}
+                                                  {eq.quantity > 1
+                                                    ? ` ×${eq.quantity}`
+                                                    : ""}
+                                                </span>
+                                                {isDefaultForThisCar && (
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${
+                                                      inThisCar
+                                                        ? "bg-slate-950 text-teal-300"
+                                                        : "bg-teal-500/15 text-teal-800 dark:text-teal-300"
+                                                    }`}
+                                                  >
+                                                    常設
+                                                  </span>
+                                                )}
+                                                {eq.isHeavy && (
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${
+                                                      inThisCar
+                                                        ? "bg-slate-950 text-amber-300"
+                                                        : "bg-amber-500/20 text-amber-800 dark:text-amber-300"
+                                                    }`}
+                                                  >
+                                                    重量
+                                                  </span>
+                                                )}
+                                              </div>
+                                              {inThisCar ? (
+                                                <Check className="w-3.5 h-3.5 shrink-0" />
+                                              ) : inOtherCar ? (
+                                                <span className="px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border text-[10px] font-black shrink-0">
+                                                  {assignedEqCarNum}号車に積載
+                                                </span>
+                                              ) : null}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+
+                                      <div className="pt-2 border-t border-border">
+                                        {freeTextEditorBlock}
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
-                          )}
-                        </div>
+                          );
+                        })()}
 
                         {/* ==================== 🔄 帰り便の乗車メンバー個別変更 ==================== */}
                         <div className="pt-2 border-t border-border space-y-2">

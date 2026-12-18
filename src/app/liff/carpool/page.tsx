@@ -131,6 +131,7 @@ interface CarEquipmentItem {
   quantity: number;
   isHeavy: boolean;
   status: "pending" | "loaded" | "returned";
+  isCustom?: boolean;
 }
 
 interface CarAssignment {
@@ -1423,6 +1424,11 @@ function LiffCarpoolContent() {
                                         ? ` ×${eqItem.quantity}`
                                         : ""}
                                     </span>
+                                    {eqItem.isCustom && (
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-[9.5px] font-black shrink-0">
+                                        手入力
+                                      </span>
+                                    )}
                                     {eqItem.isHeavy && (
                                       <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[9.5px] font-black shrink-0">
                                         重量

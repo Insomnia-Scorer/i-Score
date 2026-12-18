@@ -13,6 +13,17 @@ import {
   type PreviousCarpoolEquipmentEntry,
 } from "@/lib/liff/equipment-sets-schema";
 import {
+  isCustomCarpoolEquipmentId,
+  normalizeCustomEquipmentKey,
+  parseCustomCarpoolEquipmentsJson,
+  sanitizeCustomCarpoolEquipmentsForSave,
+  serializeCustomCarpoolEquipments,
+  updateCustomCarpoolEquipmentStatus,
+  type CarpoolEquipmentStatus,
+  type CustomCarpoolEquipmentInput,
+  type CustomCarpoolEquipmentItem,
+} from "@/lib/liff/carpool-custom-equipments";
+import {
   comparePlayersByConditionAndUniform,
   getTodayJstDateKey,
   resolveEffectivePlayerConditionOnDate,
@@ -136,6 +147,7 @@ export interface SimpleCarpoolExistingCar {
     name: string;
   }>;
   equipmentIds?: string[];
+  customEquipments?: CustomCarpoolEquipmentItem[];
 }
 
 export interface SimpleCarpoolVenueOption {
@@ -197,6 +209,7 @@ export interface SimpleCarpoolSavePayload {
       id: string;
     }> | null;
     equipmentIds?: string[];
+    customEquipments?: CustomCarpoolEquipmentInput[];
   }>;
 }
 
@@ -519,6 +532,14 @@ function buildDemoContext(): SimpleCarpoolContextResponse {
         hasReturnDiff: false,
         returnRiders: [],
         equipmentIds: ["demo-eq-4"],
+        customEquipments: [
+          {
+            id: "custom_eq_demo_1",
+            name: "氷・クーラーボックス",
+            quantity: 1,
+            status: "pending",
+          },
+        ],
       },
       {
         id: "demo-cp-3",
@@ -535,6 +556,7 @@ function buildDemoContext(): SimpleCarpoolContextResponse {
         hasReturnDiff: false,
         returnRiders: [],
         equipmentIds: ["demo-eq-1", "demo-eq-2", "demo-eq-3"],
+        customEquipments: [],
       },
     ],
   };
@@ -727,6 +749,7 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
               capacity: eventCarpools.capacity,
               carType: eventCarpools.carType,
               returnRidersJson: eventCarpools.returnRidersJson,
+              customEquipmentsJson: eventCarpools.customEquipmentsJson,
             })
             .from(eventCarpools)
             .leftJoin(teamMembers, eq(eventCarpools.driverId, teamMembers.id))
@@ -1035,18 +1058,35 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
     const candidatePrevEvents = teamEvents
       .filter((ev) => ev.id !== selectedEvent?.id)
       .slice(0, 15);
-    if (candidatePrevEvents.length > 0 && validEquipmentIdsSet.size > 0) {
+    if (candidatePrevEvents.length > 0) {
       const candidatePrevEventIds = candidatePrevEvents.map((ev) => ev.id);
-      const prevEqRows = await db
-        .select({
-          eventId: eventEquipments.eventId,
-          equipmentId: eventEquipments.equipmentId,
-          carpoolId: eventEquipments.carpoolId,
-        })
-        .from(eventEquipments)
-        .where(inArray(eventEquipments.eventId, candidatePrevEventIds))
-        .all()
-        .catch(() => []);
+      const [prevEqRows, prevCarpoolRows] = await Promise.all([
+        validEquipmentIdsSet.size > 0
+          ? db
+              .select({
+                eventId: eventEquipments.eventId,
+                equipmentId: eventEquipments.equipmentId,
+                carpoolId: eventEquipments.carpoolId,
+              })
+              .from(eventEquipments)
+              .where(inArray(eventEquipments.eventId, candidatePrevEventIds))
+              .all()
+              .catch(() => [])
+          : Promise.resolve([]),
+        db
+          .select({
+            id: eventCarpools.id,
+            eventId: eventCarpools.eventId,
+            carId: eventCarpools.carId,
+            driverId: eventCarpools.driverId,
+            carType: eventCarpools.carType,
+            customEquipmentsJson: eventCarpools.customEquipmentsJson,
+          })
+          .from(eventCarpools)
+          .where(inArray(eventCarpools.eventId, candidatePrevEventIds))
+          .all()
+          .catch(() => []),
+      ]);
 
       const eqByEventAndCarpool = new Map<string, Map<string, string[]>>();
       for (const row of prevEqRows) {
@@ -1069,6 +1109,17 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
         cpMap.set(row.carpoolId, list);
       }
 
+      const prevCarpoolsByEventId = new Map<string, typeof prevCarpoolRows>();
+      const eventIdsWithCustomEq = new Set<string>();
+      for (const pcp of prevCarpoolRows) {
+        const list = prevCarpoolsByEventId.get(pcp.eventId) || [];
+        list.push(pcp);
+        prevCarpoolsByEventId.set(pcp.eventId, list);
+        if (parseCustomCarpoolEquipmentsJson(pcp.customEquipmentsJson).length > 0) {
+          eventIdsWithCustomEq.add(pcp.eventId);
+        }
+      }
+
       // 対象予定日以前の直近予定を優先、なければ最新の登録済み予定を採用
       const targetStartMs = selectedEvent
         ? new Date(selectedEvent.startAt).getTime()
@@ -1080,32 +1131,33 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
         return new Date(b.startAt).getTime() - new Date(a.startAt).getTime();
       });
 
-      const matchedPrevEv = sortedPrevCandidates.find((ev) =>
-        eqByEventAndCarpool.has(ev.id)
+      const matchedPrevEv = sortedPrevCandidates.find(
+        (ev) => eqByEventAndCarpool.has(ev.id) || eventIdsWithCustomEq.has(ev.id)
       );
       if (matchedPrevEv) {
         const cpMap = eqByEventAndCarpool.get(matchedPrevEv.id);
-        const prevCarpools = await db
-          .select({
-            id: eventCarpools.id,
-            carId: eventCarpools.carId,
-            driverId: eventCarpools.driverId,
-            carType: eventCarpools.carType,
-          })
-          .from(eventCarpools)
-          .where(eq(eventCarpools.eventId, matchedPrevEv.id))
-          .all()
-          .catch(() => []);
+        const prevCarpools = prevCarpoolsByEventId.get(matchedPrevEv.id) || [];
 
         const snapCars: PreviousCarpoolEquipmentEntry[] = [];
         for (const pcp of prevCarpools) {
           const assignedIds = cpMap?.get(pcp.id) || [];
-          if (assignedIds.length === 0) continue;
+          const customItems = parseCustomCarpoolEquipmentsJson(
+            pcp.customEquipmentsJson
+          );
+          if (assignedIds.length === 0 && customItems.length === 0) continue;
           snapCars.push({
             carId: pcp.carId || null,
             driverMemberId: pcp.driverId || null,
             isCargo: pcp.carType === "cargo",
             equipmentIds: assignedIds,
+            ...(customItems.length > 0
+              ? {
+                  customEquipments: customItems.map((item) => ({
+                    name: item.name,
+                    quantity: item.quantity,
+                  })),
+                }
+              : {}),
           });
         }
 
@@ -1145,6 +1197,9 @@ liffCarpoolSimpleRouter.get("/context", async (c) => {
           hasReturnDiff: parsedReturn.hasReturnDiff,
           returnRiders: parsedReturn.returnRiders,
           equipmentIds: eqIdsByCarpoolId.get(cp.id) || [],
+          customEquipments: parseCustomCarpoolEquipmentsJson(
+            cp.customEquipmentsJson
+          ),
         };
       }
     );
@@ -1309,7 +1364,10 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         .all()
         .catch(() => []),
       db
-        .select({ id: eventCarpools.id })
+        .select({
+          id: eventCarpools.id,
+          customEquipmentsJson: eventCarpools.customEquipmentsJson,
+        })
         .from(eventCarpools)
         .where(eq(eventCarpools.eventId, targetEventId))
         .all(),
@@ -1352,6 +1410,28 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
     const validEquipmentIdSet = new Set(existingTeamEqRows.map((eqItem) => eqItem.id));
     const currentCarpoolIdSet = new Set(currentCarpools.map((cp) => cp.id));
 
+    const existingCustomStatusById = new Map<string, CarpoolEquipmentStatus>();
+    const existingCustomStatusByCarpoolIdAndNameKey = new Map<
+      string,
+      Map<string, CarpoolEquipmentStatus>
+    >();
+    const existingCustomStatusByNameKey = new Map<string, CarpoolEquipmentStatus>();
+    for (const cpRow of currentCarpools) {
+      const parsedCustom = parseCustomCarpoolEquipmentsJson(
+        cpRow.customEquipmentsJson
+      );
+      const nameMap = new Map<string, CarpoolEquipmentStatus>();
+      for (const item of parsedCustom) {
+        existingCustomStatusById.set(item.id, item.status);
+        const nameKey = normalizeCustomEquipmentKey(item.name);
+        nameMap.set(nameKey, item.status);
+        if (!existingCustomStatusByNameKey.has(nameKey)) {
+          existingCustomStatusByNameKey.set(nameKey, item.status);
+        }
+      }
+      existingCustomStatusByCarpoolIdAndNameKey.set(cpRow.id, nameMap);
+    }
+
     // 3. 排他制御（同一運転手の重複登録防止・同一乗客の複数号車重複防止）
     const usedDriverIds = new Set<string>();
     const usedPlayerRiderIds = new Set<string>();
@@ -1370,6 +1450,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
       riders: Array<{ playerId: string | null; memberId: string | null }>;
       returnRidersJson: string | null;
       equipmentIds: string[];
+      customEquipmentsJson: string | null;
     }> = [];
 
     for (const rawCar of rawCars) {
@@ -1555,6 +1636,18 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         }
       }
 
+      const perCarpoolNameStatusMap = isExistingForEvent
+        ? existingCustomStatusByCarpoolIdAndNameKey.get(carpoolId)
+        : existingCustomStatusByNameKey;
+      const sanitizedCustomEquipments = sanitizeCustomCarpoolEquipmentsForSave(
+        rawCar.customEquipments,
+        existingCustomStatusById,
+        perCarpoolNameStatusMap
+      );
+      const customEquipmentsJson = serializeCustomCarpoolEquipments(
+        sanitizedCustomEquipments
+      );
+
       resolvedCarsToSave.push({
         carpoolId,
         isUpdate: isExistingForEvent,
@@ -1565,6 +1658,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
         riders: sanitizedRiders,
         returnRidersJson,
         equipmentIds: carEquipmentIds,
+        customEquipmentsJson,
       });
     }
 
@@ -1624,6 +1718,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
             capacity: car.capacity,
             carType: car.carType,
             returnRidersJson: car.returnRidersJson,
+            customEquipmentsJson: car.customEquipmentsJson,
           })
           .where(eq(eventCarpools.id, car.carpoolId));
       } else {
@@ -1637,6 +1732,7 @@ liffCarpoolSimpleRouter.post("/save", async (c) => {
           highwayFee: 0,
           parkingFee: 0,
           returnRidersJson: car.returnRidersJson,
+          customEquipmentsJson: car.customEquipmentsJson,
         });
       }
     }
@@ -1882,6 +1978,84 @@ liffCarpoolSimpleRouter.post("/equipment-status", async (c) => {
       typeof body.carpoolId === "string" && body.carpoolId.trim()
         ? body.carpoolId.trim()
         : null;
+
+    if (isCustomCarpoolEquipmentId(equipmentId)) {
+      const evRow = await db
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.id, eventId), eq(events.teamId, teamId)))
+        .get();
+
+      if (!evRow) {
+        return c.json({ success: false, error: "予定が見つかりません" }, 404);
+      }
+
+      let targetCarpoolRow:
+        | { id: string; customEquipmentsJson: string | null }
+        | undefined;
+
+      if (cleanCarpoolId) {
+        targetCarpoolRow = await db
+          .select({
+            id: eventCarpools.id,
+            customEquipmentsJson: eventCarpools.customEquipmentsJson,
+          })
+          .from(eventCarpools)
+          .where(
+            and(
+              eq(eventCarpools.id, cleanCarpoolId),
+              eq(eventCarpools.eventId, eventId)
+            )
+          )
+          .get();
+        if (!targetCarpoolRow) {
+          return c.json(
+            { success: false, error: "指定された配車枠はこの予定に存在しません" },
+            400
+          );
+        }
+      } else {
+        const eventCarpoolRows = await db
+          .select({
+            id: eventCarpools.id,
+            customEquipmentsJson: eventCarpools.customEquipmentsJson,
+          })
+          .from(eventCarpools)
+          .where(eq(eventCarpools.eventId, eventId))
+          .all();
+        targetCarpoolRow = eventCarpoolRows.find((row) =>
+          parseCustomCarpoolEquipmentsJson(row.customEquipmentsJson).some(
+            (item) => item.id === equipmentId
+          )
+        );
+      }
+
+      if (!targetCarpoolRow) {
+        return c.json(
+          { success: false, error: "指定された自由入力の道具が見つかりません" },
+          404
+        );
+      }
+
+      const updated = updateCustomCarpoolEquipmentStatus(
+        targetCarpoolRow.customEquipmentsJson,
+        equipmentId,
+        nextStatus
+      );
+      if (!updated.found) {
+        return c.json(
+          { success: false, error: "指定された自由入力の道具が見つかりません" },
+          404
+        );
+      }
+
+      await db
+        .update(eventCarpools)
+        .set({ customEquipmentsJson: updated.serialized })
+        .where(eq(eventCarpools.id, targetCarpoolRow.id));
+
+      return c.json({ success: true, isDemo: false, status: nextStatus });
+    }
 
     const [evRow, eqMasterRow, cpRow] = await Promise.all([
       db

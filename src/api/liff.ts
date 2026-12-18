@@ -80,6 +80,7 @@ import {
   parseCarpoolRouteConfig,
   resolveEffectiveDepartureLocation,
 } from "@/lib/liff/carpool-route";
+import { parseCustomCarpoolEquipmentsJson } from "@/lib/liff/carpool-custom-equipments";
 import { aggregateTeamPlayerPositions } from "@/lib/liff/player-positions-and-growth";
 import {
   comparePlayersByConditionAndUniform,
@@ -5781,7 +5782,17 @@ app.get("/carpool", async (c) => {
           { name: "高橋 陸 (選手)", type: "player" },
           { name: "佐藤 ママ (保護者)", type: "adult" },
         ],
-        equipments: [],
+        equipments: [
+          {
+            eventEquipmentId: "custom_eq_demo_1",
+            equipmentId: "custom_eq_demo_1",
+            name: "氷・クーラーボックス",
+            quantity: 1,
+            isHeavy: false,
+            status: "pending" as const,
+            isCustom: true,
+          },
+        ],
       },
       {
         carpoolId: "demo-cp-2",
@@ -5831,6 +5842,7 @@ app.get("/carpool", async (c) => {
             quantity: 2,
             isHeavy: true,
             status: "loaded" as const,
+            isCustom: false,
           },
           {
             eventEquipmentId: "demo-eq-ev-2",
@@ -5839,6 +5851,7 @@ app.get("/carpool", async (c) => {
             quantity: 1,
             isHeavy: true,
             status: "loaded" as const,
+            isCustom: false,
           },
           {
             eventEquipmentId: "demo-eq-ev-3",
@@ -5847,6 +5860,7 @@ app.get("/carpool", async (c) => {
             quantity: 1,
             isHeavy: false,
             status: "pending" as const,
+            isCustom: false,
           },
         ],
       },
@@ -5958,6 +5972,7 @@ app.get("/carpool", async (c) => {
           capacity: eventCarpools.capacity,
           carType: eventCarpools.carType,
           returnRidersJson: eventCarpools.returnRidersJson,
+          customEquipmentsJson: eventCarpools.customEquipmentsJson,
           carName: memberCars.name,
           carColor: memberCars.color,
           numberPlate: memberCars.numberPlate,
@@ -6138,6 +6153,7 @@ app.get("/carpool", async (c) => {
         quantity: number;
         isHeavy: boolean;
         status: "pending" | "loaded" | "returned";
+        isCustom: boolean;
       }>
     >();
     for (const evEq of eventEqRows) {
@@ -6160,6 +6176,7 @@ app.get("/carpool", async (c) => {
         quantity: master.quantity,
         isHeavy: master.isHeavy,
         status: normStatus,
+        isCustom: false,
       });
     }
 
@@ -6231,6 +6248,19 @@ app.get("/carpool", async (c) => {
         }
       }
 
+      const masterEquipments = equipmentsByCarpoolId.get(car.id) || [];
+      const customEquipments = parseCustomCarpoolEquipmentsJson(
+        car.customEquipmentsJson
+      ).map((item) => ({
+        eventEquipmentId: item.id,
+        equipmentId: item.id,
+        name: item.name,
+        quantity: item.quantity,
+        isHeavy: false,
+        status: item.status,
+        isCustom: true,
+      }));
+
       return {
         carpoolId: car.id,
         carNumber: index + 1,
@@ -6243,7 +6273,7 @@ app.get("/carpool", async (c) => {
         passengers,
         hasReturnDiff,
         returnPassengers,
-        equipments: equipmentsByCarpoolId.get(car.id) || [],
+        equipments: [...masterEquipments, ...customEquipments],
       };
     });
 

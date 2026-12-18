@@ -31,6 +31,7 @@ export interface CarpoolShareEquipmentItem {
   quantity: number;
   isHeavy: boolean;
   status: "pending" | "loaded" | "returned";
+  isCustom?: boolean;
 }
 
 export interface CarpoolSharePassengerItem {
@@ -280,11 +281,18 @@ export function CarpoolSummaryShareModal({
       initializedKeyRef.current = null;
       return;
     }
+    const equipmentSig = carpool.cars
+      .map((c) =>
+        (c.equipments || [])
+          .map((eq) => `${eq.equipmentId}:${eq.name}:${eq.quantity}`)
+          .join(",")
+      )
+      .join("|");
     const sessionKey = `${teamId || ""}:${carpool.eventId || ""}:${
       carpool.eventTitle
     }:${carpool.cars.length}:${carpool.gatherLocation}:${
       carpool.destination
-    }:${carpool.gatherTime}:${JSON.stringify(carpool.routeConfig || null)}`;
+    }:${carpool.gatherTime}:${JSON.stringify(carpool.routeConfig || null)}:${equipmentSig}`;
     if (initializedKeyRef.current === sessionKey) {
       return;
     }
