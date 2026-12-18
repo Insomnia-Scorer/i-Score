@@ -5,6 +5,9 @@ import {
   buildValhallaRouteRequestBody,
   decodeEncodedPolyline,
   deduplicateAdjacentPoints,
+  extractGoogleComputedRoute,
+  extractGoogleDirectionsRoute,
+  extractLatLngPoint,
   formatRouteDistanceLabel,
   formatRouteDurationLabel,
   MAX_ROUTE_POINTS,
@@ -122,18 +125,28 @@ describe("carpool-route-geometry helpers", () => {
     });
   });
 
-  describe("simplifyRoutePath", () => {
-    it("preserves endpoints and caps vertex count", () => {
-      const raw = Array.from({ length: 1200 }, (_, i) => ({
-        lat: 35.5 + i * 0.0001,
+  describe("simplifyRoutePath (iterative RDP)", () => {
+    it("preserves sharp 90-degree corners while compressing collinear straight segments", () => {
+      const legEast = Array.from({ length: 800 }, (_, i) => ({
+        lat: 35.5,
         lng: 139.6 + i * 0.0001,
       }));
-      const simplified = simplifyRoutePath(raw, 200);
-      expect(simplified.length).toBeLessThanOrEqual(200);
-      expect(simplified[0]).toEqual(raw[0]);
-      expect(simplified[simplified.length - 1]).toEqual(raw[raw.length - 1]);
+      const corner = { lat: 35.5, lng: 139.6 + 800 * 0.0001 };
+      const legNorth = Array.from({ length: 800 }, (_, i) => ({
+        lat: 35.5 + (i + 1) * 0.0001,
+        lng: 139.6 + 800 * 0.0001,
+      }));
+      const combined = [...legEast, corner, ...legNorth]; // 1601 points
 
-      expect(simplifyRoutePath(raw.slice(0, 10), 200).length).toBe(10);
+      const simplified = simplifyRoutePath(combined, 100);
+      expect(simplified.length).toBeLessThanOrEqual(100);
+      expect(simplified[0]).toEqual(combined[0]);
+      expect(simplified[simplified.length - 1]).toEqual(
+        combined[combined.length - 1]
+      );
+      expect(simplified).toContainEqual(corner);
+
+      expect(simplifyRoutePath(combined.slice(0, 10), 200).length).toBe(10);
     });
   });
 
@@ -146,8 +159,16 @@ describe("carpool-route-geometry helpers", () => {
       expect(pathStr).toBe("139.721800,35.518200;139.689500,35.545800");
     });
 
-    it("parses valid OSRM route payload and rejects failures", () => {
-      const poly5 = encodeTestPolyline(
+    it("parses valid OSRM route payload and selects shorter non-detour alternative within 12% duration", () => {
+      const detourPoly5 = encodeTestPolyline(
+        [
+          { lat: 35.5182, lng: 139.7218 },
+          { lat: 35.56, lng: 139.74 },
+          { lat: 35.5458, lng: 139.6895 },
+        ],
+        5
+      );
+      const cleanPoly5 = encodeTestPolyline(
         [
           { lat: 35.5182, lng: 139.7218 },
           { lat: 35.532, lng: 139.705 },
@@ -155,27 +176,35 @@ describe("carpool-route-geometry helpers", () => {
         ],
         5
       );
+
       const parsed = parseOsrmRouteResponse({
         code: "Ok",
         routes: [
           {
-            geometry: poly5,
+            // Fast on paper via highway detour, but nearly 2x longer
+            geometry: detourPoly5,
+            distance: 9200,
+            duration: 600,
+            legs: [{ distance: 9200, duration: 600 }],
+          },
+          {
+            // Within +12% of fastest duration (<= 672s) and much shorter
+            geometry: cleanPoly5,
             distance: 4820.4,
-            duration: 740.8,
+            duration: 640.8,
             legs: [
-              { distance: 2100.2, duration: 310.1 },
-              { distance: 2720.2, duration: 430.7 },
+              { distance: 2100.2, duration: 300.1 },
+              { distance: 2720.2, duration: 340.7 },
             ],
           },
         ],
       });
       expect(parsed).not.toBeNull();
-      expect(parsed?.path.length).toBe(3);
       expect(parsed?.distanceMeters).toBe(4820);
-      expect(parsed?.durationSeconds).toBe(741);
+      expect(parsed?.durationSeconds).toBe(641);
       expect(parsed?.legs).toEqual([
-        { distanceMeters: 2100, durationSeconds: 310 },
-        { distanceMeters: 2720, durationSeconds: 431 },
+        { distanceMeters: 2100, durationSeconds: 300 },
+        { distanceMeters: 2720, durationSeconds: 341 },
       ]);
 
       expect(parseOsrmRouteResponse({ code: "NoRoute", routes: [] })).toBeNull();
@@ -184,19 +213,54 @@ describe("carpool-route-geometry helpers", () => {
   });
 
   describe("Valhalla helpers", () => {
-    it("builds Valhalla request body with break locations", () => {
-      const body = buildValhallaRouteRequestBody([
+    it("builds Japan-tuned Valhalla request with search_filter and avoidTolls options", () => {
+      const stdBody = buildValhallaRouteRequestBody([
         { lat: 35.5182, lng: 139.7218 },
         { lat: 35.5458, lng: 139.6895 },
       ]);
-      expect(body).toEqual({
-        locations: [
-          { lat: 35.5182, lon: 139.7218, type: "break" },
-          { lat: 35.5458, lon: 139.6895, type: "break" },
+      expect(stdBody.locations).toEqual([
+        {
+          lat: 35.5182,
+          lon: 139.7218,
+          type: "break",
+          search_filter: {
+            max_road_class: "trunk",
+            exclude_tunnel: true,
+            exclude_ramp: true,
+            exclude_closures: true,
+          },
+        },
+        {
+          lat: 35.5458,
+          lon: 139.6895,
+          type: "break",
+          search_filter: {
+            max_road_class: "trunk",
+            exclude_tunnel: true,
+            exclude_ramp: true,
+            exclude_closures: true,
+          },
+        },
+      ]);
+      expect(stdBody.costing).toBe("auto");
+      expect(stdBody.costing_options.auto.maneuver_penalty).toBe(18);
+      expect(stdBody.costing_options.auto.alley_factor).toBe(8.0);
+      expect(stdBody.costing_options.auto.use_tolls).toBe(0.55);
+
+      const noTollBody = buildValhallaRouteRequestBody(
+        [
+          { lat: 35.5182, lng: 139.7218 },
+          { lat: 35.5458, lng: 139.6895 },
         ],
-        costing: "auto",
-        directions_options: { units: "kilometers" },
-      });
+        { avoidTolls: true, useSnapFilter: false }
+      );
+      expect(noTollBody.locations).toEqual([
+        { lat: 35.5182, lon: 139.7218, type: "break" },
+        { lat: 35.5458, lon: 139.6895, type: "break" },
+      ]);
+      expect(noTollBody.costing_options.auto.use_tolls).toBe(0.0);
+      expect(noTollBody.costing_options.auto.toll_booth_penalty).toBe(1800);
+      expect(noTollBody.costing_options.auto.use_highways).toBe(0.15);
     });
 
     it("stitches multi-leg Valhalla polyline6 shapes without duplicate boundary vertices", () => {
@@ -239,6 +303,95 @@ describe("carpool-route-geometry helpers", () => {
       ]);
 
       expect(parseValhallaRouteResponse({})).toBeNull();
+    });
+  });
+
+  describe("Google Routes & Directions extractors", () => {
+    it("extracts LatLng literals and Google Maps LatLng instances safely", () => {
+      expect(extractLatLngPoint({ lat: 35.5, lng: 139.7 })).toEqual({
+        lat: 35.5,
+        lng: 139.7,
+      });
+      expect(
+        extractLatLngPoint({ lat: () => 35.5182, lng: () => 139.7218 })
+      ).toEqual({
+        lat: 35.5182,
+        lng: 139.7218,
+      });
+      expect(extractLatLngPoint({ lat: 95, lng: 139.7 })).toBeNull();
+      expect(extractLatLngPoint(null)).toBeNull();
+    });
+
+    it("extracts Google computeRoutes output", () => {
+      const computed = extractGoogleComputedRoute({
+        path: [
+          { lat: () => 35.5182, lng: () => 139.7218 },
+          { lat: () => 35.532, lng: () => 139.705 },
+          { lat: () => 35.5458, lng: () => 139.6895 },
+        ],
+        distanceMeters: 4850,
+        durationMillis: 720_000,
+        legs: [{ distanceMeters: 4850, durationMillis: 720_000 }],
+      });
+
+      expect(computed).toEqual({
+        path: [
+          { lat: 35.5182, lng: 139.7218 },
+          { lat: 35.532, lng: 139.705 },
+          { lat: 35.5458, lng: 139.6895 },
+        ],
+        distanceMeters: 4850,
+        durationSeconds: 720,
+        legs: [{ distanceMeters: 4850, durationSeconds: 720 }],
+      });
+    });
+
+    it("stitches DirectionsService step paths deduplicating seam vertices and falls back to overview_path", () => {
+      const stitched = extractGoogleDirectionsRoute({
+        legs: [
+          {
+            distance: { value: 3200 },
+            duration: { value: 480 },
+            steps: [
+              {
+                path: [
+                  { lat: () => 35.5182, lng: () => 139.7218 },
+                  { lat: () => 35.532, lng: () => 139.705 },
+                ],
+              },
+              {
+                path: [
+                  { lat: () => 35.532, lng: () => 139.705 },
+                  { lat: () => 35.5458, lng: () => 139.6895 },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(stitched).toEqual({
+        path: [
+          { lat: 35.5182, lng: 139.7218 },
+          { lat: 35.532, lng: 139.705 },
+          { lat: 35.5458, lng: 139.6895 },
+        ],
+        distanceMeters: 3200,
+        durationSeconds: 480,
+        legs: [{ distanceMeters: 3200, durationSeconds: 480 }],
+      });
+
+      const overviewFallback = extractGoogleDirectionsRoute({
+        legs: [{ distance: { value: 2100 }, duration: { value: 300 }, steps: [] }],
+        overview_path: [
+          { lat: 35.5182, lng: 139.7218 },
+          { lat: 35.5458, lng: 139.6895 },
+        ],
+      });
+      expect(overviewFallback?.path).toEqual([
+        { lat: 35.5182, lng: 139.7218 },
+        { lat: 35.5458, lng: 139.6895 },
+      ]);
+      expect(overviewFallback?.distanceMeters).toBe(2100);
     });
   });
 

@@ -21,6 +21,8 @@ import {
 } from "@/lib/liff/carpool-route";
 import {
   buildStraightFallbackRoute,
+  extractGoogleComputedRoute,
+  extractGoogleDirectionsRoute,
   formatRouteDistanceLabel,
   formatRouteDurationLabel,
   normalizeRouteWaypointsKey,
@@ -193,9 +195,20 @@ interface GoogleMapsNamespace {
   event?: {
     trigger(instance: unknown, eventName: string): void;
   };
+  importLibrary?: (name: string) => Promise<Record<string, unknown>>;
+  DirectionsService?: new () => {
+    route(
+      request: Record<string, unknown>,
+      callback: (response: unknown, status: string) => void
+    ): void;
+  };
   Geocoder: new () => {
     geocode(
-      request: { address: string; region?: string },
+      request: {
+        address: string;
+        region?: string;
+        bounds?: { south: number; west: number; north: number; east: number };
+      },
       callback: (
         results: GoogleGeocoderResultItem[] | null,
         status: string
@@ -281,8 +294,53 @@ function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> {
 // ==========================================
 const STALE_THRESHOLD_MS = 90_000; // 90秒以上更新がない場合は「最終通過地点」表示
 const GEOCODE_CACHE_PREFIX = "iscore_convoy_geo_v1:";
-const ROAD_ROUTE_CACHE_PREFIX = "iscore_convoy_road_route_v1:";
+const ROAD_ROUTE_CACHE_PREFIX = "iscore_convoy_road_route_v2:";
+const AVOID_TOLLS_STORAGE_KEY = "iscore_convoy_avoid_tolls_v1";
+const GOOGLE_ROUTES_DENIED_PREFIX = "iscore_gmaps_routes_denied_v1:";
+const GOOGLE_DIRECTIONS_DENIED_PREFIX = "iscore_gmaps_directions_denied_v1:";
 const ROAD_ROUTE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getApiKeyFingerprint(key: string): string {
+  let hash = 5381;
+  for (let i = 0; i < key.length; i++) {
+    hash = ((hash << 5) + hash + key.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+function isGoogleApiPermissionError(errOrStatus: unknown): boolean {
+  if (!errOrStatus) return false;
+  const text =
+    typeof errOrStatus === "string"
+      ? errOrStatus
+      : errOrStatus instanceof Error
+      ? `${errOrStatus.name} ${errOrStatus.message}`
+      : JSON.stringify(errOrStatus);
+  const upper = text.toUpperCase();
+  return (
+    upper.includes("PERMISSION_DENIED") ||
+    upper.includes("REQUEST_DENIED") ||
+    upper.includes("FORBIDDEN") ||
+    upper.includes("403") ||
+    upper.includes("NOT_ACTIVATED") ||
+    upper.includes("SERVICE_BLOCKED") ||
+    upper.includes("API_KEY_") ||
+    upper.includes("HAS NOT BEEN USED") ||
+    upper.includes("NOT ENABLED")
+  );
+}
+
+function buildGeocoderBiasBounds(
+  anchor: GoogleLatLngLiteral | null
+): { south: number; west: number; north: number; east: number } | null {
+  if (!anchor) return null;
+  return {
+    south: Math.max(-85, anchor.lat - 0.45),
+    west: Math.max(-180, anchor.lng - 0.45),
+    north: Math.min(85, anchor.lat + 0.45),
+    east: Math.min(180, anchor.lng + 0.45),
+  };
+}
 
 function haversineDistanceKm(
   a: GoogleLatLngLiteral,
@@ -566,8 +624,19 @@ export function CarpoolConvoyLiveMap({
   );
   const [isLoadingRoadRoute, setIsLoadingRoadRoute] = useState(false);
   const [roadRouteRetryTick, setRoadRouteRetryTick] = useState(0);
+  const [avoidTolls, setAvoidTolls] = useState(false);
   const [googleSdkReady, setGoogleSdkReady] = useState(false);
   const [googleMapAuthFailed, setGoogleMapAuthFailed] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(AVOID_TOLLS_STORAGE_KEY) === "1") {
+        setAvoidTolls(true);
+      }
+    } catch {
+      // ignore storage error
+    }
+  }, []);
 
   // APIキー設定モーダル（IT管理者・監督・指導者向け）
   const [isKeyModalOpen, setIsKeyModalOpen] = useState(false);
@@ -1377,7 +1446,17 @@ export function CarpoolConvoyLiveMap({
     };
   }, [effectiveApiKey, isExpanded]);
 
-  // 目的地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
+  const resolvedOriginCoordsRef = useRef<GoogleLatLngLiteral | null>(
+    resolvedOriginCoords
+  );
+  resolvedOriginCoordsRef.current = resolvedOriginCoords;
+  const resolvedDestCoordsRef = useRef<GoogleLatLngLiteral | null>(
+    resolvedDestCoords
+  );
+  resolvedDestCoordsRef.current = resolvedDestCoords;
+  const lastHandledRetryTickRef = useRef<number>(0);
+
+  // 目的地座標を Google Maps Geocoder で解決（localStorageキャッシュ＋近傍boundsバイアス）
   useEffect(() => {
     if (
       !googleSdkReady ||
@@ -1408,25 +1487,33 @@ export function CarpoolConvoyLiveMap({
 
     let cancelled = false;
     const geocoder = new gmapsNsRef.current.Geocoder();
-    geocoder.geocode({ address: destQuery, region: "JP" }, (results, status) => {
-      if (cancelled) return;
-      if (status === "OK" && results && results[0]?.geometry?.location) {
-        const loc = results[0].geometry.location;
-        const coords = { lat: loc.lat(), lng: loc.lng() };
-        setResolvedDestCoords(coords);
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify(coords));
-        } catch {
-          // ignore
+    const biasBounds = buildGeocoderBiasBounds(resolvedOriginCoordsRef.current);
+    geocoder.geocode(
+      {
+        address: destQuery,
+        region: "JP",
+        ...(biasBounds ? { bounds: biasBounds } : {}),
+      },
+      (results, status) => {
+        if (cancelled) return;
+        if (status === "OK" && results && results[0]?.geometry?.location) {
+          const loc = results[0].geometry.location;
+          const coords = { lat: loc.lat(), lng: loc.lng() };
+          setResolvedDestCoords(coords);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(coords));
+          } catch {
+            // ignore
+          }
         }
       }
-    });
+    );
     return () => {
       cancelled = true;
     };
   }, [googleSdkReady, resolvedDestCoords, destQuery, ignoredGeoQueries]);
 
-  // 出発地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
+  // 出発地座標を Google Maps Geocoder で解決（localStorageキャッシュ＋近傍boundsバイアス）
   useEffect(() => {
     if (
       !googleSdkReady ||
@@ -1457,8 +1544,13 @@ export function CarpoolConvoyLiveMap({
 
     let cancelled = false;
     const geocoder = new gmapsNsRef.current.Geocoder();
+    const biasBounds = buildGeocoderBiasBounds(resolvedDestCoordsRef.current);
     geocoder.geocode(
-      { address: originQuery, region: "JP" },
+      {
+        address: originQuery,
+        region: "JP",
+        ...(biasBounds ? { bounds: biasBounds } : {}),
+      },
       (results, status) => {
         if (cancelled) return;
         if (status === "OK" && results && results[0]?.geometry?.location) {
@@ -1478,7 +1570,7 @@ export function CarpoolConvoyLiveMap({
     };
   }, [googleSdkReady, resolvedOriginCoords, originQuery, ignoredGeoQueries]);
 
-  // 経由地座標を Google Maps Geocoder で解決（localStorageキャッシュ）
+  // 経由地座標を Google Maps Geocoder で解決（localStorageキャッシュ＋近傍boundsバイアス）
   useEffect(() => {
     const initialCoords: Array<GoogleLatLngLiteral | null> =
       effectiveWaypoints.map((w) => {
@@ -1514,32 +1606,42 @@ export function CarpoolConvoyLiveMap({
 
     let cancelled = false;
     const geocoder = new gmapsNsRef.current.Geocoder();
+    const wpBiasBounds = buildGeocoderBiasBounds(
+      resolvedOriginCoordsRef.current || resolvedDestCoordsRef.current
+    );
 
     effectiveWaypoints.forEach((wp, idx) => {
       if (initialCoords[idx] !== null) return;
       if (!wp.query || ignoredGeoQueries.has(wp.query)) return;
 
-      geocoder.geocode({ address: wp.query, region: "JP" }, (results, status) => {
-        if (cancelled) return;
-        if (status === "OK" && results && results[0]?.geometry?.location) {
-          const loc = results[0].geometry.location;
-          const coords = { lat: loc.lat(), lng: loc.lng() };
-          try {
-            localStorage.setItem(
-              `${GEOCODE_CACHE_PREFIX}${wp.query}`,
-              JSON.stringify(coords)
-            );
-          } catch {
-            // ignore
+      geocoder.geocode(
+        {
+          address: wp.query,
+          region: "JP",
+          ...(wpBiasBounds ? { bounds: wpBiasBounds } : {}),
+        },
+        (results, status) => {
+          if (cancelled) return;
+          if (status === "OK" && results && results[0]?.geometry?.location) {
+            const loc = results[0].geometry.location;
+            const coords = { lat: loc.lat(), lng: loc.lng() };
+            try {
+              localStorage.setItem(
+                `${GEOCODE_CACHE_PREFIX}${wp.query}`,
+                JSON.stringify(coords)
+              );
+            } catch {
+              // ignore
+            }
+            setResolvedWaypointCoords((prev) => {
+              if (prev.length !== effectiveWaypoints.length) return prev;
+              const next = [...prev];
+              next[idx] = coords;
+              return next;
+            });
           }
-          setResolvedWaypointCoords((prev) => {
-            if (prev.length !== effectiveWaypoints.length) return prev;
-            const next = [...prev];
-            next[idx] = coords;
-            return next;
-          });
         }
-      });
+      );
     });
 
     return () => {
@@ -1551,7 +1653,7 @@ export function CarpoolConvoyLiveMap({
   const useRealGoogleMap = Boolean(effectiveApiKey && !googleMapAuthFailed);
 
   // ==========================================
-  // 4.5 道路沿いルート形状（OSRM ➔ Valhalla フォールバック + 端末キャッシュ）
+  // 4.5 道路沿いルート形状（Google Routes/Directions ➔ Valhalla/OSRM ➔ 直線フォールバック）
   // ==========================================
   const nowRefMs = snapshot?.serverTime || Date.now();
   const activeTargetLabel = (
@@ -1639,14 +1741,69 @@ export function CarpoolConvoyLiveMap({
 
   useEffect(() => {
     const anchorPoints = resolvedAnchorCoordsRef.current;
+    const isManualRetry =
+      roadRouteRetryTick !== lastHandledRetryTickRef.current;
+    lastHandledRetryTickRef.current = roadRouteRetryTick;
+
     if (anchorPoints.length < 2 || !resolvedAnchorKey) {
       setRoadRoute(null);
       setIsLoadingRoadRoute(false);
       return;
     }
 
-    const cacheKey = `${ROAD_ROUTE_CACHE_PREFIX}${resolvedAnchorKey}`;
-    if (roadRouteRetryTick === 0) {
+    const cacheKey = `${ROAD_ROUTE_CACHE_PREFIX}${
+      avoidTolls ? "notoll" : "std"
+    }:${resolvedAnchorKey}`;
+    const apiKeyFp = effectiveApiKey
+      ? getApiKeyFingerprint(effectiveApiKey)
+      : "";
+
+    if (isManualRetry) {
+      try {
+        localStorage.removeItem(cacheKey);
+      } catch {
+        // ignore
+      }
+      if (apiKeyFp) {
+        try {
+          sessionStorage.removeItem(`${GOOGLE_ROUTES_DENIED_PREFIX}${apiKeyFp}`);
+          sessionStorage.removeItem(
+            `${GOOGLE_DIRECTIONS_DENIED_PREFIX}${apiKeyFp}`
+          );
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const readSessionDenied = (flagKey: string): boolean => {
+      try {
+        return sessionStorage.getItem(flagKey) === "1";
+      } catch {
+        return false;
+      }
+    };
+    const writeSessionDenied = (flagKey: string) => {
+      try {
+        sessionStorage.setItem(flagKey, "1");
+      } catch {
+        // ignore
+      }
+    };
+
+    const canTryGoogle = Boolean(
+      useRealGoogleMap && googleSdkReady && gmapsNsRef.current && apiKeyFp
+    );
+    const routesDenied = canTryGoogle
+      ? readSessionDenied(`${GOOGLE_ROUTES_DENIED_PREFIX}${apiKeyFp}`)
+      : true;
+    const directionsDenied = canTryGoogle
+      ? readSessionDenied(`${GOOGLE_DIRECTIONS_DENIED_PREFIX}${apiKeyFp}`)
+      : true;
+    const shouldTryGoogle = canTryGoogle && (!routesDenied || !directionsDenied);
+
+    let cachedOsmFallback: RoadRouteGeometryResult | null = null;
+    if (!isManualRetry) {
       try {
         const rawCached = localStorage.getItem(cacheKey);
         if (rawCached) {
@@ -1662,9 +1819,15 @@ export function CarpoolConvoyLiveMap({
             typeof parsed.savedAt === "number" &&
             Date.now() - parsed.savedAt < ROAD_ROUTE_CACHE_TTL_MS
           ) {
-            setRoadRoute(parsed.route);
-            setIsLoadingRoadRoute(false);
-            return;
+            const isCachedGoogle =
+              parsed.route.source === "google_routes" ||
+              parsed.route.source === "google_directions";
+            if (isCachedGoogle || !shouldTryGoogle) {
+              setRoadRoute(parsed.route);
+              setIsLoadingRoadRoute(false);
+              return;
+            }
+            cachedOsmFallback = parsed.route;
           }
         }
       } catch {
@@ -1674,17 +1837,161 @@ export function CarpoolConvoyLiveMap({
 
     let cancelled = false;
     const abortController = new AbortController();
-    setRoadRoute(null);
+    setRoadRoute(cachedOsmFallback);
     setIsLoadingRoadRoute(true);
+
+    const saveToCache = (routeToSave: RoadRouteGeometryResult) => {
+      if (routeToSave.source === "straight") return;
+      try {
+        localStorage.setItem(
+          cacheKey,
+          JSON.stringify({
+            savedAt: Date.now(),
+            route: routeToSave,
+          })
+        );
+      } catch {
+        // ignore storage quota error
+      }
+    };
 
     const timerId = window.setTimeout(async () => {
       try {
+        // Tier 1a: Google Maps JS Routes API
+        if (
+          canTryGoogle &&
+          !routesDenied &&
+          gmapsNsRef.current?.importLibrary
+        ) {
+          try {
+            const routesLib = await gmapsNsRef.current.importLibrary("routes");
+            if (cancelled) return;
+            const RouteClass = routesLib?.Route as
+              | {
+                  computeRoutes?: (
+                    req: Record<string, unknown>
+                  ) => Promise<{ routes?: unknown[] }>;
+                }
+              | undefined;
+            if (RouteClass?.computeRoutes) {
+              const intermediates = anchorPoints.slice(1, -1).map((pt) => ({
+                location: { lat: pt.lat, lng: pt.lng },
+              }));
+              const computeRes = await RouteClass.computeRoutes({
+                origin: { lat: anchorPoints[0].lat, lng: anchorPoints[0].lng },
+                destination: {
+                  lat: anchorPoints[anchorPoints.length - 1].lat,
+                  lng: anchorPoints[anchorPoints.length - 1].lng,
+                },
+                ...(intermediates.length > 0 ? { intermediates } : {}),
+                travelMode: "DRIVING",
+                routingPreference: "TRAFFIC_UNAWARE",
+                routeModifiers: { avoidTolls },
+                region: "JP",
+                fields: ["path", "distanceMeters", "durationMillis", "legs"],
+              });
+              if (cancelled) return;
+              const extracted = extractGoogleComputedRoute(
+                computeRes?.routes?.[0]
+              );
+              if (extracted) {
+                const googleResult: RoadRouteGeometryResult = {
+                  ...extracted,
+                  source: "google_routes",
+                };
+                setRoadRoute(googleResult);
+                saveToCache(googleResult);
+                return;
+              }
+            }
+          } catch (err) {
+            if (isGoogleApiPermissionError(err)) {
+              writeSessionDenied(`${GOOGLE_ROUTES_DENIED_PREFIX}${apiKeyFp}`);
+            }
+          }
+        }
+
+        // Tier 1b: Google Maps JS Legacy DirectionsService
+        if (
+          canTryGoogle &&
+          !directionsDenied &&
+          gmapsNsRef.current?.DirectionsService
+        ) {
+          const directionsRes = await new Promise<{
+            route: Omit<RoadRouteGeometryResult, "source"> | null;
+            denied: boolean;
+          }>((resolve) => {
+            try {
+              const svc = new gmapsNsRef.current!.DirectionsService!();
+              const waypointsReq = anchorPoints.slice(1, -1).map((pt) => ({
+                location: { lat: pt.lat, lng: pt.lng },
+                stopover: true,
+              }));
+              svc.route(
+                {
+                  origin: {
+                    lat: anchorPoints[0].lat,
+                    lng: anchorPoints[0].lng,
+                  },
+                  destination: {
+                    lat: anchorPoints[anchorPoints.length - 1].lat,
+                    lng: anchorPoints[anchorPoints.length - 1].lng,
+                  },
+                  ...(waypointsReq.length > 0
+                    ? { waypoints: waypointsReq }
+                    : {}),
+                  travelMode: "DRIVING",
+                  avoidTolls,
+                  region: "JP",
+                  provideRouteAlternatives: false,
+                },
+                (res, status) => {
+                  if (status === "OK" && res && typeof res === "object") {
+                    const routesArr = (res as { routes?: unknown[] }).routes;
+                    resolve({
+                      route: extractGoogleDirectionsRoute(routesArr?.[0]),
+                      denied: false,
+                    });
+                  } else {
+                    resolve({
+                      route: null,
+                      denied: status === "REQUEST_DENIED",
+                    });
+                  }
+                }
+              );
+            } catch {
+              resolve({ route: null, denied: false });
+            }
+          });
+          if (cancelled) return;
+          if (directionsRes.denied) {
+            writeSessionDenied(`${GOOGLE_DIRECTIONS_DENIED_PREFIX}${apiKeyFp}`);
+          }
+          if (directionsRes.route) {
+            const googleDirResult: RoadRouteGeometryResult = {
+              ...directionsRes.route,
+              source: "google_directions",
+            };
+            setRoadRoute(googleDirResult);
+            saveToCache(googleDirResult);
+            return;
+          }
+        }
+
+        if (cachedOsmFallback) {
+          setRoadRoute(cachedOsmFallback);
+          return;
+        }
+
+        // Tier 2: サーバー経由 日本調整済み Valhalla ➔ OSRM フォールバック
         const pointsParam = anchorPoints
           .map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`)
           .join(";");
         const qs = new URLSearchParams({
           teamId: teamId || "demo-team",
           points: pointsParam,
+          avoidTolls: avoidTolls ? "1" : "0",
         });
         const res = await fetch(
           `/api/liff/carpool-convoy/route-geometry?${qs.toString()}`,
@@ -1711,25 +2018,15 @@ export function CarpoolConvoyLiveMap({
           data.route.path.length >= 2
         ) {
           setRoadRoute(data.route);
-          if (data.route.source !== "straight") {
-            try {
-              localStorage.setItem(
-                cacheKey,
-                JSON.stringify({
-                  savedAt: Date.now(),
-                  route: data.route,
-                })
-              );
-            } catch {
-              // ignore storage quota error
-            }
-          }
+          saveToCache(data.route);
         } else {
           setRoadRoute(buildStraightFallbackRoute(anchorPoints));
         }
       } catch {
         if (!cancelled) {
-          setRoadRoute(buildStraightFallbackRoute(anchorPoints));
+          setRoadRoute(
+            cachedOsmFallback ?? buildStraightFallbackRoute(anchorPoints)
+          );
         }
       } finally {
         if (!cancelled) {
@@ -1743,7 +2040,15 @@ export function CarpoolConvoyLiveMap({
       window.clearTimeout(timerId);
       abortController.abort();
     };
-  }, [teamId, resolvedAnchorKey, roadRouteRetryTick]);
+  }, [
+    teamId,
+    resolvedAnchorKey,
+    avoidTolls,
+    useRealGoogleMap,
+    googleSdkReady,
+    effectiveApiKey,
+    roadRouteRetryTick,
+  ]);
 
   // Google Map インスタンス生成（永続ホスト要素を使用し全画面切替時の再課金をゼロ化）
   useEffect(() => {
@@ -2420,9 +2725,22 @@ export function CarpoolConvoyLiveMap({
             }
           : prev
       );
+      try {
+        const keysToReset = [effectiveApiKey, apiKeyInput.trim()].filter(
+          (k): k is string => Boolean(k)
+        );
+        for (const k of keysToReset) {
+          const fp = getApiKeyFingerprint(k);
+          sessionStorage.removeItem(`${GOOGLE_ROUTES_DENIED_PREFIX}${fp}`);
+          sessionStorage.removeItem(`${GOOGLE_DIRECTIONS_DENIED_PREFIX}${fp}`);
+        }
+      } catch {
+        // ignore sessionStorage error
+      }
       setIsKeyModalOpen(false);
       hasAutoFittedRef.current = false;
       lastAutoFitSignatureRef.current = "";
+      setRoadRouteRetryTick((n) => n + 1);
       toast.success(
         apiKeyInput.trim()
           ? "Google Maps APIキーを保存しました！地図を切り替えます"
@@ -2433,7 +2751,26 @@ export function CarpoolConvoyLiveMap({
     } finally {
       setIsSavingKey(false);
     }
-  }, [teamId, apiKeyInput, effectiveUserId, effectiveUserName]);
+  }, [
+    teamId,
+    apiKeyInput,
+    effectiveApiKey,
+    effectiveUserId,
+    effectiveUserName,
+  ]);
+
+  const handleToggleAvoidTolls = useCallback(() => {
+    setAvoidTolls((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AVOID_TOLLS_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage error
+      }
+      userHasInteractedMapRef.current = false;
+      return next;
+    });
+  }, []);
 
   // サマリー集計
   const sharingCount = enrichedCars.filter(
@@ -2449,9 +2786,11 @@ export function CarpoolConvoyLiveMap({
     null;
 
   const hasRouteSummary = Boolean(roadRoute && roadRoute.distanceMeters > 0);
-  const isRoadGeometryReal = Boolean(
-    roadRoute && roadRoute.source !== "straight" && roadRoute.path.length >= 2
-  );
+  const isGoogleRouteSource =
+    roadRoute?.source === "google_routes" ||
+    roadRoute?.source === "google_directions";
+  const isOsmRouteSource =
+    roadRoute?.source === "valhalla" || roadRoute?.source === "osrm";
   const routeDistanceLabel =
     roadRoute && roadRoute.distanceMeters > 0
       ? formatRouteDistanceLabel(roadRoute.distanceMeters)
@@ -2460,6 +2799,78 @@ export function CarpoolConvoyLiveMap({
     roadRoute && roadRoute.durationSeconds > 0
       ? formatRouteDurationLabel(roadRoute.durationSeconds)
       : "";
+
+  const renderRouteSourceBadge = () => (
+    <span
+      className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 shrink-0 ${
+        isLoadingRoadRoute
+          ? "bg-muted text-muted-foreground border border-border"
+          : isGoogleRouteSource
+          ? "bg-[#eff6ff] text-[#1A73E8] border border-[#bfdbfe]"
+          : isOsmRouteSource
+          ? "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-border"
+          : "bg-muted text-muted-foreground border border-border"
+      }`}
+    >
+      <Route className="w-3 h-3" />
+      <span>
+        {isLoadingRoadRoute
+          ? "道路計算中"
+          : isGoogleRouteSource
+          ? "Google道路ルート"
+          : isOsmRouteSource
+          ? "道路ルート（OSM）"
+          : "直線目安"}
+      </span>
+    </span>
+  );
+
+  const renderTollToggleAndRetry = (compact: boolean) => (
+    <div className="flex items-center gap-1.5 shrink-0">
+      <div className="inline-flex rounded-lg border border-border bg-muted/60 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => {
+            if (avoidTolls) handleToggleAvoidTolls();
+          }}
+          className={`px-2 py-0.5 text-[11px] cursor-pointer transition-colors ${
+            !avoidTolls
+              ? "bg-[#0f172a] text-white font-black"
+              : "text-muted-foreground hover:text-foreground font-bold"
+          }`}
+        >
+          標準
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!avoidTolls) handleToggleAvoidTolls();
+          }}
+          className={`px-2 py-0.5 text-[11px] cursor-pointer transition-colors ${
+            avoidTolls
+              ? "bg-teal-600 text-white font-black"
+              : "text-muted-foreground hover:text-foreground font-bold"
+          }`}
+        >
+          一般道優先
+        </button>
+      </div>
+
+      {!isLoadingRoadRoute && resolvedAnchorCoords.length >= 2 && (
+        <button
+          type="button"
+          onClick={() => setRoadRouteRetryTick((n) => n + 1)}
+          title="ルートを再取得"
+          className={`px-2 py-0.5 rounded-lg border border-border bg-card hover:bg-muted text-[#1A73E8] text-[11px] font-black inline-flex items-center gap-1 cursor-pointer ${
+            compact ? "" : ""
+          }`}
+        >
+          <RefreshCw className="w-3 h-3" />
+          <span>再取得</span>
+        </button>
+      )}
+    </div>
+  );
 
   const renderMapToolbar = (compactFullscreen: boolean) => (
     <div className="px-3 py-2 bg-muted/60 flex flex-wrap items-center justify-between gap-2">
@@ -3061,7 +3472,7 @@ export function CarpoolConvoyLiveMap({
             </div>
 
             {/* ==================== 1.3 道路ルート距離・所要時間 ＆ 各地点フォーカス帯 ==================== */}
-            {routeAnchorPoints.length > 0 && (
+            {(routeAnchorPoints.length > 0 || hasRouteSummary) && (
               <div className="px-3.5 py-2.5 bg-card space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -3075,22 +3486,7 @@ export function CarpoolConvoyLiveMap({
                       {direction === "outbound" ? "往路ルート" : "復路ルート"}
                     </span>
 
-                    <span
-                      className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 shrink-0 ${
-                        isRoadGeometryReal
-                          ? "bg-[#eff6ff] text-[#1A73E8] border border-[#bfdbfe]"
-                          : "bg-muted text-muted-foreground border border-border"
-                      }`}
-                    >
-                      <Route className="w-3 h-3" />
-                      <span>
-                        {isLoadingRoadRoute
-                          ? "道路計算中"
-                          : isRoadGeometryReal
-                          ? "道路ルート"
-                          : "直線目安"}
-                      </span>
-                    </span>
+                    {renderRouteSourceBadge()}
 
                     {hasRouteSummary && (
                       <span className="text-xs font-black text-foreground tabular-nums">
@@ -3099,19 +3495,30 @@ export function CarpoolConvoyLiveMap({
                     )}
                   </div>
 
-                  {!isLoadingRoadRoute &&
-                    roadRoute?.source === "straight" &&
-                    resolvedAnchorCoords.length >= 2 && (
+                  {renderTollToggleAndRetry(false)}
+                </div>
+
+                {useRealGoogleMap &&
+                  canManageMapsKey &&
+                  snapshot?.googleMapsKeySource !== "env" &&
+                  isOsmRouteSource &&
+                  !isLoadingRoadRoute && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-[#eff6ff] border border-[#bfdbfe] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-slate-700 leading-snug">
+                        💡 Google Cloud で「Routes API」を有効化すると Googleマップと同等の高精度ルートになります
+                      </span>
                       <button
                         type="button"
-                        onClick={() => setRoadRouteRetryTick((n) => n + 1)}
-                        className="px-2 py-0.5 rounded-lg border border-border bg-muted hover:bg-muted/80 text-[#1A73E8] text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        onClick={() => {
+                          setApiKeyInput(snapshot?.googleMapsApiKey || "");
+                          setIsKeyModalOpen(true);
+                        }}
+                        className="px-2 py-0.5 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white font-black shrink-0 cursor-pointer"
                       >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>道路ルート再取得</span>
+                        設定手順
                       </button>
-                    )}
-                </div>
+                    </div>
+                  )}
 
                 {renderStopChipsBar()}
               </div>
@@ -3489,8 +3896,21 @@ export function CarpoolConvoyLiveMap({
             {/* ツールバー ＋ 経由地点フォーカス帯 */}
             <div className="border-b border-border bg-muted/40 shrink-0">
               {renderMapToolbar(true)}
-              {routeAnchorPoints.length > 0 && (
-                <div className="px-3 pb-2">{renderStopChipsBar()}</div>
+              {(routeAnchorPoints.length > 0 || hasRouteSummary) && (
+                <div className="px-3 pb-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      {renderRouteSourceBadge()}
+                      {hasRouteSummary && (
+                        <span className="font-black text-foreground tabular-nums">
+                          {routeDistanceLabel} ・ {routeDurationLabel}
+                        </span>
+                      )}
+                    </div>
+                    {renderTollToggleAndRetry(true)}
+                  </div>
+                  {routeAnchorPoints.length > 0 && renderStopChipsBar()}
+                </div>
               )}
             </div>
 
@@ -3646,7 +4066,7 @@ export function CarpoolConvoyLiveMap({
                     🔒 無料枠（月10,000回）で安全に使う推奨設定
                   </div>
                   <div>
-                    1. Google Cloud で「Maps JavaScript API」と「Geocoding API」を有効化
+                    1. Google Cloud で「Maps JavaScript API」「Geocoding API」を有効化（推奨：高精度ルート表示に「Routes API」も有効化）
                   </div>
                   <div>
                     2. アプリケーションの制限（HTTPリファラ）に{" "}

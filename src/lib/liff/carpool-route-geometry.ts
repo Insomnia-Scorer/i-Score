@@ -10,7 +10,12 @@ export interface RouteLegSummary {
   durationSeconds: number;
 }
 
-export type RoadRouteSource = "osrm" | "valhalla" | "straight";
+export type RoadRouteSource =
+  | "google_routes"
+  | "google_directions"
+  | "valhalla"
+  | "osrm"
+  | "straight";
 
 export interface RoadRouteGeometryResult {
   path: LatLngPoint[];
@@ -22,7 +27,7 @@ export interface RoadRouteGeometryResult {
 
 export const MIN_ROUTE_POINTS = 2;
 export const MAX_ROUTE_POINTS = 10;
-export const DEFAULT_MAX_SIMPLIFIED_PATH_POINTS = 600;
+export const DEFAULT_MAX_SIMPLIFIED_PATH_POINTS = 900;
 
 function isValidLatLngPoint(pt: LatLngPoint): boolean {
   return (
@@ -183,16 +188,88 @@ export function decodeEncodedPolyline(
   return points;
 }
 
-export function simplifyRoutePath(
+function perpendicularSegmentDistanceDeg(
+  p: LatLngPoint,
+  a: LatLngPoint,
+  b: LatLngPoint
+): number {
+  const midLatRad = (((a.lat + b.lat) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.1, Math.cos(midLatRad));
+  const ax = a.lng * cosLat;
+  const ay = a.lat;
+  const bx = b.lng * cosLat;
+  const by = b.lat;
+  const px = p.lng * cosLat;
+  const py = p.lat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)
+  );
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function rdpSimplify(
   points: ReadonlyArray<LatLngPoint>,
-  maxPoints = DEFAULT_MAX_SIMPLIFIED_PATH_POINTS
+  epsilon: number
 ): LatLngPoint[] {
-  if (points.length === 0) return [];
-  const limit = Math.max(2, Math.floor(maxPoints));
-  if (points.length <= limit) {
+  const n = points.length;
+  if (n <= 2) {
     return points.map((p) => ({ lat: p.lat, lng: p.lng }));
   }
 
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const stack: Array<[number, number]> = [[0, n - 1]];
+
+  while (stack.length > 0) {
+    const pair = stack.pop()!;
+    const start = pair[0];
+    const end = pair[1];
+    if (end - start <= 1) continue;
+
+    let maxDist = 0;
+    let maxIdx = -1;
+    const a = points[start];
+    const b = points[end];
+
+    for (let i = start + 1; i < end; i++) {
+      const dist = perpendicularSegmentDistanceDeg(points[i], a, b);
+      if (dist > maxDist) {
+        maxDist = dist;
+        maxIdx = i;
+      }
+    }
+
+    if (maxDist > epsilon && maxIdx !== -1) {
+      keep[maxIdx] = 1;
+      stack.push([start, maxIdx], [maxIdx, end]);
+    }
+  }
+
+  const out: LatLngPoint[] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) {
+      out.push({ lat: points[i].lat, lng: points[i].lng });
+    }
+  }
+  return out;
+}
+
+function decimateUniformKeepingEndpoints(
+  points: ReadonlyArray<LatLngPoint>,
+  limit: number
+): LatLngPoint[] {
+  if (points.length <= limit) {
+    return points.map((p) => ({ lat: p.lat, lng: p.lng }));
+  }
   const out: LatLngPoint[] = [{ lat: points[0].lat, lng: points[0].lng }];
   const step = (points.length - 1) / (limit - 1);
   let lastIdx = 0;
@@ -208,6 +285,30 @@ export function simplifyRoutePath(
   const tail = points[points.length - 1];
   out.push({ lat: tail.lat, lng: tail.lng });
   return out;
+}
+
+export function simplifyRoutePath(
+  points: ReadonlyArray<LatLngPoint>,
+  maxPoints = DEFAULT_MAX_SIMPLIFIED_PATH_POINTS
+): LatLngPoint[] {
+  if (points.length === 0) return [];
+  const limit = Math.max(2, Math.floor(maxPoints));
+  if (points.length <= limit) {
+    return points.map((p) => ({ lat: p.lat, lng: p.lng }));
+  }
+
+  let epsilon = 0.00003; // 約3m相当
+  let simplified = rdpSimplify(points, epsilon);
+
+  for (let iter = 0; iter < 12 && simplified.length > limit; iter++) {
+    epsilon *= 2;
+    simplified = rdpSimplify(points, epsilon);
+  }
+
+  if (simplified.length > limit) {
+    return decimateUniformKeepingEndpoints(simplified, limit);
+  }
+  return simplified;
 }
 
 /**
@@ -230,68 +331,164 @@ export function parseOsrmRouteResponse(
     return null;
   }
 
-  const route = obj.routes[0];
-  if (!route || typeof route !== "object") return null;
-  const r = route as Record<string, unknown>;
-  if (typeof r.geometry !== "string" || !r.geometry) return null;
+  interface OsrmCandidate {
+    decoded: LatLngPoint[];
+    distanceMeters: number;
+    durationSeconds: number;
+    legs: RouteLegSummary[];
+  }
 
-  const decoded = decodeEncodedPolyline(r.geometry, 5);
-  if (decoded.length < 2) return null;
-  const path = simplifyRoutePath(decoded, DEFAULT_MAX_SIMPLIFIED_PATH_POINTS);
+  const candidates: OsrmCandidate[] = [];
+
+  for (const route of obj.routes) {
+    if (!route || typeof route !== "object") continue;
+    const r = route as Record<string, unknown>;
+    if (typeof r.geometry !== "string" || !r.geometry) continue;
+
+    const decoded = decodeEncodedPolyline(r.geometry, 5);
+    if (decoded.length < 2) continue;
+
+    const legs: RouteLegSummary[] = Array.isArray(r.legs)
+      ? r.legs
+          .map((leg): RouteLegSummary | null => {
+            if (!leg || typeof leg !== "object") return null;
+            const l = leg as Record<string, unknown>;
+            const d =
+              typeof l.distance === "number" && Number.isFinite(l.distance)
+                ? Math.max(0, Math.round(l.distance))
+                : 0;
+            const t =
+              typeof l.duration === "number" && Number.isFinite(l.duration)
+                ? Math.max(0, Math.round(l.duration))
+                : 0;
+            return { distanceMeters: d, durationSeconds: t };
+          })
+          .filter((item): item is RouteLegSummary => Boolean(item))
+      : [];
+
+    const legsDistSum = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
+    const legsDurSum = legs.reduce((acc, l) => acc + l.durationSeconds, 0);
+
+    const distanceMeters =
+      typeof r.distance === "number" && Number.isFinite(r.distance)
+        ? Math.max(0, Math.round(r.distance))
+        : legsDistSum;
+    const durationSeconds =
+      typeof r.duration === "number" && Number.isFinite(r.duration)
+        ? Math.max(0, Math.round(r.duration))
+        : legsDurSum;
+
+    candidates.push({
+      decoded,
+      distanceMeters,
+      durationSeconds,
+      legs,
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  const minDuration = Math.min(...candidates.map((c) => c.durationSeconds));
+  const durationCeiling =
+    minDuration > 0 ? minDuration * 1.12 : Number.POSITIVE_INFINITY;
+  const reasonable = candidates.filter(
+    (c) => c.durationSeconds <= durationCeiling
+  );
+  const pool = reasonable.length > 0 ? reasonable : candidates;
+  const best = pool.reduce((prev, curr) => {
+    if (curr.distanceMeters !== prev.distanceMeters) {
+      return curr.distanceMeters < prev.distanceMeters ? curr : prev;
+    }
+    return curr.durationSeconds < prev.durationSeconds ? curr : prev;
+  });
+
+  const path = simplifyRoutePath(best.decoded, DEFAULT_MAX_SIMPLIFIED_PATH_POINTS);
   if (path.length < 2) return null;
-
-  const legs: RouteLegSummary[] = Array.isArray(r.legs)
-    ? r.legs
-        .map((leg): RouteLegSummary | null => {
-          if (!leg || typeof leg !== "object") return null;
-          const l = leg as Record<string, unknown>;
-          const d =
-            typeof l.distance === "number" && Number.isFinite(l.distance)
-              ? Math.max(0, Math.round(l.distance))
-              : 0;
-          const t =
-            typeof l.duration === "number" && Number.isFinite(l.duration)
-              ? Math.max(0, Math.round(l.duration))
-              : 0;
-          return { distanceMeters: d, durationSeconds: t };
-        })
-        .filter((item): item is RouteLegSummary => Boolean(item))
-    : [];
-
-  const legsDistSum = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
-  const legsDurSum = legs.reduce((acc, l) => acc + l.durationSeconds, 0);
-
-  const distanceMeters =
-    typeof r.distance === "number" && Number.isFinite(r.distance)
-      ? Math.max(0, Math.round(r.distance))
-      : legsDistSum;
-  const durationSeconds =
-    typeof r.duration === "number" && Number.isFinite(r.duration)
-      ? Math.max(0, Math.round(r.duration))
-      : legsDurSum;
 
   return {
     path,
-    distanceMeters,
-    durationSeconds,
-    legs,
+    distanceMeters: best.distanceMeters,
+    durationSeconds: best.durationSeconds,
+    legs: best.legs,
   };
 }
 
-export function buildValhallaRouteRequestBody(
-  points: ReadonlyArray<LatLngPoint>
-): {
-  locations: Array<{ lat: number; lon: number; type: "break" }>;
+export interface ValhallaRouteOptions {
+  avoidTolls?: boolean;
+  useSnapFilter?: boolean;
+}
+
+export interface ValhallaLocationEntry {
+  lat: number;
+  lon: number;
+  type: "break";
+  search_filter?: {
+    max_road_class: "trunk";
+    exclude_tunnel: boolean;
+    exclude_ramp: boolean;
+    exclude_closures: boolean;
+  };
+}
+
+export interface ValhallaRouteRequestBody {
+  locations: ValhallaLocationEntry[];
   costing: "auto";
+  costing_options: {
+    auto: {
+      maneuver_penalty: number;
+      alley_factor: number;
+      service_penalty: number;
+      service_factor: number;
+      destination_only_penalty: number;
+      exclude_unpaved: boolean;
+      use_highways: number;
+      use_tolls: number;
+      toll_booth_penalty: number;
+      shortest: boolean;
+    };
+  };
   directions_options: { units: "kilometers" };
-} {
+}
+
+export function buildValhallaRouteRequestBody(
+  points: ReadonlyArray<LatLngPoint>,
+  options?: ValhallaRouteOptions
+): ValhallaRouteRequestBody {
+  const avoidTolls = Boolean(options?.avoidTolls);
+  const useSnapFilter = options?.useSnapFilter ?? true;
+
   return {
-    locations: points.map((p) => ({
-      lat: p.lat,
-      lon: p.lng,
-      type: "break" as const,
-    })),
+    locations: points.map((p) => {
+      const base: ValhallaLocationEntry = {
+        lat: p.lat,
+        lon: p.lng,
+        type: "break",
+      };
+      if (useSnapFilter) {
+        base.search_filter = {
+          max_road_class: "trunk",
+          exclude_tunnel: true,
+          exclude_ramp: true,
+          exclude_closures: true,
+        };
+      }
+      return base;
+    }),
     costing: "auto",
+    costing_options: {
+      auto: {
+        maneuver_penalty: 18,
+        alley_factor: 8.0,
+        service_penalty: 35,
+        service_factor: 3.0,
+        destination_only_penalty: 300,
+        exclude_unpaved: true,
+        use_highways: avoidTolls ? 0.15 : 0.85,
+        use_tolls: avoidTolls ? 0.0 : 0.55,
+        toll_booth_penalty: avoidTolls ? 1800 : 30,
+        shortest: false,
+      },
+    },
     directions_options: { units: "kilometers" },
   };
 }
@@ -380,6 +577,187 @@ export function parseValhallaRouteResponse(
     Number.isFinite(tripSummary.time)
       ? Math.max(0, Math.round(tripSummary.time))
       : legsDurSum;
+
+  return {
+    path,
+    distanceMeters,
+    durationSeconds,
+    legs,
+  };
+}
+
+export function extractLatLngPoint(raw: unknown): LatLngPoint | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+
+  let lat: unknown;
+  let lng: unknown;
+
+  if (typeof obj.lat === "function" && typeof obj.lng === "function") {
+    lat = (obj.lat as () => unknown)();
+    lng = (obj.lng as () => unknown)();
+  } else {
+    lat = obj.lat;
+    lng = obj.lng;
+  }
+
+  if (typeof lat !== "number" || typeof lng !== "number") return null;
+  const pt = { lat, lng };
+  return isValidLatLngPoint(pt) ? pt : null;
+}
+
+export function extractGoogleComputedRoute(
+  rawRoute: unknown
+): Omit<RoadRouteGeometryResult, "source"> | null {
+  if (!rawRoute || typeof rawRoute !== "object") return null;
+  const r = rawRoute as Record<string, unknown>;
+
+  const rawPath: LatLngPoint[] = [];
+  if (Array.isArray(r.path)) {
+    for (const item of r.path) {
+      const pt = extractLatLngPoint(item);
+      if (pt) rawPath.push(pt);
+    }
+  }
+
+  const legs: RouteLegSummary[] = [];
+  if (Array.isArray(r.legs)) {
+    for (const rawLeg of r.legs) {
+      if (!rawLeg || typeof rawLeg !== "object") continue;
+      const l = rawLeg as Record<string, unknown>;
+      const legDist =
+        typeof l.distanceMeters === "number" &&
+        Number.isFinite(l.distanceMeters)
+          ? Math.max(0, Math.round(l.distanceMeters))
+          : 0;
+      const legDur =
+        typeof l.durationMillis === "number" &&
+        Number.isFinite(l.durationMillis)
+          ? Math.max(0, Math.round(l.durationMillis / 1000))
+          : 0;
+      legs.push({ distanceMeters: legDist, durationSeconds: legDur });
+
+      if (rawPath.length < 2 && Array.isArray(l.path)) {
+        for (let i = 0; i < l.path.length; i++) {
+          const pt = extractLatLngPoint(l.path[i]);
+          if (!pt) continue;
+          if (
+            rawPath.length > 0 &&
+            haversineMeters(rawPath[rawPath.length - 1], pt) < 1
+          ) {
+            continue;
+          }
+          rawPath.push(pt);
+        }
+      }
+    }
+  }
+
+  if (rawPath.length < 2) return null;
+
+  const path = simplifyRoutePath(rawPath, DEFAULT_MAX_SIMPLIFIED_PATH_POINTS);
+  if (path.length < 2) return null;
+
+  const legsDistSum = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
+  const legsDurSum = legs.reduce((acc, l) => acc + l.durationSeconds, 0);
+
+  const distanceMeters =
+    typeof r.distanceMeters === "number" && Number.isFinite(r.distanceMeters)
+      ? Math.max(0, Math.round(r.distanceMeters))
+      : legsDistSum;
+  const durationSeconds =
+    typeof r.durationMillis === "number" && Number.isFinite(r.durationMillis)
+      ? Math.max(0, Math.round(r.durationMillis / 1000))
+      : legsDurSum;
+
+  return {
+    path,
+    distanceMeters,
+    durationSeconds,
+    legs,
+  };
+}
+
+export function extractGoogleDirectionsRoute(
+  rawRoute: unknown
+): Omit<RoadRouteGeometryResult, "source"> | null {
+  if (!rawRoute || typeof rawRoute !== "object") return null;
+  const r = rawRoute as Record<string, unknown>;
+
+  const combinedPath: LatLngPoint[] = [];
+  const legs: RouteLegSummary[] = [];
+
+  if (Array.isArray(r.legs)) {
+    for (const rawLeg of r.legs) {
+      if (!rawLeg || typeof rawLeg !== "object") continue;
+      const l = rawLeg as Record<string, unknown>;
+
+      const distObj =
+        l.distance && typeof l.distance === "object"
+          ? (l.distance as Record<string, unknown>)
+          : null;
+      const durObj =
+        l.duration && typeof l.duration === "object"
+          ? (l.duration as Record<string, unknown>)
+          : null;
+
+      const legDist =
+        distObj &&
+        typeof distObj.value === "number" &&
+        Number.isFinite(distObj.value)
+          ? Math.max(0, Math.round(distObj.value))
+          : 0;
+      const legDur =
+        durObj &&
+        typeof durObj.value === "number" &&
+        Number.isFinite(durObj.value)
+          ? Math.max(0, Math.round(durObj.value))
+          : 0;
+      legs.push({ distanceMeters: legDist, durationSeconds: legDur });
+
+      if (Array.isArray(l.steps)) {
+        for (const rawStep of l.steps) {
+          if (!rawStep || typeof rawStep !== "object") continue;
+          const s = rawStep as Record<string, unknown>;
+          const stepArr = Array.isArray(s.path)
+            ? s.path
+            : Array.isArray(s.lat_lngs)
+            ? s.lat_lngs
+            : [];
+          for (const vertex of stepArr) {
+            const pt = extractLatLngPoint(vertex);
+            if (!pt) continue;
+            if (
+              combinedPath.length > 0 &&
+              haversineMeters(combinedPath[combinedPath.length - 1], pt) < 1
+            ) {
+              continue;
+            }
+            combinedPath.push(pt);
+          }
+        }
+      }
+    }
+  }
+
+  if (combinedPath.length < 2 && Array.isArray(r.overview_path)) {
+    combinedPath.length = 0;
+    for (const vertex of r.overview_path) {
+      const pt = extractLatLngPoint(vertex);
+      if (pt) combinedPath.push(pt);
+    }
+  }
+
+  if (combinedPath.length < 2) return null;
+
+  const path = simplifyRoutePath(
+    combinedPath,
+    DEFAULT_MAX_SIMPLIFIED_PATH_POINTS
+  );
+  if (path.length < 2) return null;
+
+  const distanceMeters = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
+  const durationSeconds = legs.reduce((acc, l) => acc + l.durationSeconds, 0);
 
   return {
     path,

@@ -1398,7 +1398,7 @@ async function fetchJsonWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs = ROUTE_GEOMETRY_UPSTREAM_TIMEOUT_MS
-): Promise<unknown | null> {
+): Promise<{ ok: boolean; status: number; data: unknown | null }> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1406,10 +1406,13 @@ async function fetchJsonWithTimeout(
       ...init,
       signal: controller.signal,
     });
-    if (!res.ok) return null;
-    return (await res.json()) as unknown;
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json()) as unknown;
+    return { ok: true, status: res.status, data };
   } catch {
-    return null;
+    return { ok: false, status: 0, data: null };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -1417,7 +1420,7 @@ async function fetchJsonWithTimeout(
 
 /**
  * GET /api/liff/carpool-convoy/route-geometry
- * 経由地・出発地・目的地を結ぶ道路沿いポリライン（OSRM ➔ Valhalla フォールバック、Edge Cache 24h）を返す
+ * 経由地・出発地・目的地を結ぶ道路沿いポリライン（Valhalla優先 + スナップ再試行 ➔ OSRMフォールバック、Edge Cache 24h）を返す
  */
 liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
   try {
@@ -1448,6 +1451,10 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
         400
       );
     }
+
+    const avoidTolls =
+      c.req.query("avoidTolls") === "1" ||
+      c.req.query("avoidTolls") === "true";
 
     const deduped = deduplicateAdjacentPoints(parsedPoints, 15);
     if (deduped.length < 2) {
@@ -1482,9 +1489,9 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
     const edgeCache = getRouteGeometryEdgeCache();
     const cacheReq = edgeCache
       ? new Request(
-          `${ROUTE_GEOMETRY_CACHE_ORIGIN}/v1/driving/${encodeURIComponent(
-            routeKey
-          )}`,
+          `${ROUTE_GEOMETRY_CACHE_ORIGIN}/v2/driving/${
+            avoidTolls ? "notoll" : "std"
+          }/${encodeURIComponent(routeKey)}`,
           { method: "GET" }
         )
       : null;
@@ -1517,39 +1524,74 @@ liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
 
     let resolvedRoute: RoadRouteGeometryResult | null = null;
 
-    // 1. Primary: OSRM Public Driving API
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${buildOsrmCoordinatesPath(
-      deduped
-    )}?overview=full&geometries=polyline&steps=false&alternatives=false`;
-    const osrmRaw = await fetchJsonWithTimeout(osrmUrl, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
+    // 1. Primary: Japan-tuned OSM Valhalla Routing API (with anti-motorway snap filter)
+    const valhallaHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
+    };
+    const valhallaPass1 = await fetchJsonWithTimeout(
+      "https://valhalla1.openstreetmap.de/route",
+      {
+        method: "POST",
+        headers: valhallaHeaders,
+        body: JSON.stringify(
+          buildValhallaRouteRequestBody(deduped, {
+            avoidTolls,
+            useSnapFilter: true,
+          })
+        ),
       },
-    });
-    const parsedOsrm = parseOsrmRouteResponse(osrmRaw);
-    if (parsedOsrm) {
-      resolvedRoute = { ...parsedOsrm, source: "osrm" };
-    }
-
-    // 2. Fallback: OSM.de Valhalla Routing API
-    if (!resolvedRoute) {
-      const valhallaRaw = await fetchJsonWithTimeout(
+      4000
+    );
+    const parsedValhalla1 = valhallaPass1.ok
+      ? parseValhallaRouteResponse(valhallaPass1.data)
+      : null;
+    if (parsedValhalla1) {
+      resolvedRoute = { ...parsedValhalla1, source: "valhalla" };
+    } else if (valhallaPass1.status >= 400 && valhallaPass1.status < 500) {
+      // 2. Relaxed-snap retry when Pass 1 returned 4xx (e.g., pin on highway SA/PA)
+      const valhallaPass2 = await fetchJsonWithTimeout(
         "https://valhalla1.openstreetmap.de/route",
         {
           method: "POST",
+          headers: valhallaHeaders,
+          body: JSON.stringify(
+            buildValhallaRouteRequestBody(deduped, {
+              avoidTolls,
+              useSnapFilter: false,
+            })
+          ),
+        },
+        3500
+      );
+      const parsedValhalla2 = valhallaPass2.ok
+        ? parseValhallaRouteResponse(valhallaPass2.data)
+        : null;
+      if (parsedValhalla2) {
+        resolvedRoute = { ...parsedValhalla2, source: "valhalla" };
+      }
+    }
+
+    // 3. Secondary fallback: Hardened OSRM (continue_straight=true & alternatives=true)
+    if (!resolvedRoute) {
+      const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${buildOsrmCoordinatesPath(
+        deduped
+      )}?overview=full&geometries=polyline&steps=false&alternatives=true&continue_straight=true`;
+      const osrmRes = await fetchJsonWithTimeout(
+        osrmUrl,
+        {
+          method: "GET",
           headers: {
-            "Content-Type": "application/json",
             Accept: "application/json",
             "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
           },
-          body: JSON.stringify(buildValhallaRouteRequestBody(deduped)),
-        }
+        },
+        4000
       );
-      const parsedValhalla = parseValhallaRouteResponse(valhallaRaw);
-      if (parsedValhalla) {
-        resolvedRoute = { ...parsedValhalla, source: "valhalla" };
+      const parsedOsrm = osrmRes.ok ? parseOsrmRouteResponse(osrmRes.data) : null;
+      if (parsedOsrm) {
+        resolvedRoute = { ...parsedOsrm, source: "osrm" };
       }
     }
 

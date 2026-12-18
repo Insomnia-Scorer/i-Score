@@ -258,7 +258,7 @@ export function GoogleMapsSettingsSection({
               {showGuide && (
                 <div className="px-3 pb-3 pt-1 border-t border-border space-y-1 text-[11px] font-bold text-muted-foreground">
                   <div>
-                    1. Google Cloud Console で「Maps JavaScript API」と「Geocoding API」を有効化
+                    1. Google Cloud Console で「Maps JavaScript API」「Geocoding API」を有効化（推奨：高精度ルート表示に「Routes API」も有効化）
                   </div>
                   <div>
                     2. HTTPリファラ制限に{" "}
