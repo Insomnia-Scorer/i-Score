@@ -1,7 +1,14 @@
 // filepath: src/components/liff/CarpoolConvoyLiveMap.tsx
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+  useMemo,
+} from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { LiffSelect } from "@/components/liff/LiffSelect";
@@ -13,6 +20,13 @@ import {
   type CarpoolRouteStop,
 } from "@/lib/liff/carpool-route";
 import {
+  buildStraightFallbackRoute,
+  formatRouteDistanceLabel,
+  formatRouteDurationLabel,
+  normalizeRouteWaypointsKey,
+  type RoadRouteGeometryResult,
+} from "@/lib/liff/carpool-route-geometry";
+import {
   Car,
   ChevronDown,
   ChevronUp,
@@ -21,9 +35,13 @@ import {
   KeyRound,
   Loader2,
   MapPin,
+  Maximize2,
+  Minimize2,
   Navigation,
   Pencil,
   Radio,
+  RefreshCw,
+  Route,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -102,13 +120,34 @@ interface GoogleMarkerInstance {
   addListener(eventName: string, handler: () => void): { remove(): void };
 }
 
-interface GooglePolylineInstance {
-  setPath(path: GoogleLatLngLiteral[]): void;
-  setOptions?(opts: {
+interface GooglePolylineIconSequence {
+  icon: {
+    path: unknown;
+    scale?: number;
     strokeColor?: string;
     strokeOpacity?: number;
     strokeWeight?: number;
-  }): void;
+    fillColor?: string;
+    fillOpacity?: number;
+  };
+  offset?: string;
+  repeat?: string;
+}
+
+interface GooglePolylineOptions {
+  path?: GoogleLatLngLiteral[];
+  map?: GoogleMapInstance | null;
+  strokeColor?: string;
+  strokeOpacity?: number;
+  strokeWeight?: number;
+  geodesic?: boolean;
+  zIndex?: number;
+  icons?: GooglePolylineIconSequence[] | null;
+}
+
+interface GooglePolylineInstance {
+  setPath(path: GoogleLatLngLiteral[]): void;
+  setOptions?(opts: GooglePolylineOptions): void;
   setMap(map: GoogleMapInstance | null): void;
 }
 
@@ -142,18 +181,18 @@ interface GoogleMapsNamespace {
     zIndex?: number;
     title?: string;
   }) => GoogleMarkerInstance;
-  Polyline: new (opts: {
-    path: GoogleLatLngLiteral[];
-    map: GoogleMapInstance;
-    strokeColor: string;
-    strokeOpacity: number;
-    strokeWeight: number;
-    geodesic?: boolean;
-  }) => GooglePolylineInstance;
+  Polyline: new (opts: GooglePolylineOptions) => GooglePolylineInstance;
   TrafficLayer: new () => GoogleTrafficLayerInstance;
   LatLngBounds: new () => GoogleLatLngBoundsInstance;
   Size: new (width: number, height: number) => unknown;
   Point: new (x: number, y: number) => unknown;
+  SymbolPath?: {
+    FORWARD_CLOSED_ARROW: unknown;
+    CIRCLE: unknown;
+  };
+  event?: {
+    trigger(instance: unknown, eventName: string): void;
+  };
   Geocoder: new () => {
     geocode(
       request: { address: string; region?: string },
@@ -242,6 +281,8 @@ function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> {
 // ==========================================
 const STALE_THRESHOLD_MS = 90_000; // 90秒以上更新がない場合は「最終通過地点」表示
 const GEOCODE_CACHE_PREFIX = "iscore_convoy_geo_v1:";
+const ROAD_ROUTE_CACHE_PREFIX = "iscore_convoy_road_route_v1:";
+const ROAD_ROUTE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function haversineDistanceKm(
   a: GoogleLatLngLiteral,
@@ -348,17 +389,20 @@ function buildVehicleMarkerSvgDataUrl(opts: {
   isSelected: boolean;
   isMine: boolean;
 }): string {
-  const pillW = 92;
-  const svgW = 104;
-  const svgH = 66;
+  const pillW = 104;
+  const svgW = 116;
+  const svgH = 72;
   const cx = svgW / 2;
-  const cy = 46;
+  const cy = 44;
+  const tipY = 69;
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
     <rect x="${(svgW - pillW) / 2}" y="2" width="${pillW}" height="22" rx="6" fill="#ffffff" stroke="${opts.fill}" stroke-width="2"/>
-    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="900" fill="#0f172a">${escapeXml(
+    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="900" fill="#0f172a">${escapeXml(
       opts.label
     )}</text>
+    <polygon points="${cx - 7.5},${cy + 8} ${cx + 7.5},${cy + 8} ${cx},${tipY + 1}" fill="#ffffff"/>
+    <polygon points="${cx - 5.5},${cy + 8} ${cx + 5.5},${cy + 8} ${cx},${tipY - 1}" fill="${opts.fill}"/>
     ${
       opts.isSelected
         ? `<circle cx="${cx}" cy="${cy}" r="18" fill="none" stroke="#0f172a" stroke-width="3"/>`
@@ -379,17 +423,20 @@ function buildVehicleMarkerSvgDataUrl(opts: {
 }
 
 function buildDestinationMarkerSvgDataUrl(title: string): string {
-  const clipped = title.length > 9 ? `${title.slice(0, 9)}…` : title;
-  const svgW = 128;
-  const svgH = 66;
+  const clipped = title.length > 12 ? `${title.slice(0, 12)}…` : title;
+  const svgW = 156;
+  const svgH = 74;
   const cx = svgW / 2;
-  const cy = 46;
+  const cy = 44;
+  const tipY = 70;
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
     <rect x="4" y="2" width="${svgW - 8}" height="22" rx="6" fill="#0f172a"/>
-    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="900" fill="#ffffff">${escapeXml(
+    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="900" fill="#ffffff">${escapeXml(
       clipped
     )}</text>
+    <polygon points="${cx - 8},${cy + 9} ${cx + 8},${cy + 9} ${cx},${tipY + 1}" fill="#ffffff"/>
+    <polygon points="${cx - 6},${cy + 9} ${cx + 6},${cy + 9} ${cx},${tipY - 1}" fill="#dc2626"/>
     <circle cx="${cx}" cy="${cy}" r="14" fill="#dc2626" stroke="#ffffff" stroke-width="3"/>
     <text x="${cx}" y="${cy + 5}" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="900" fill="#ffffff">🏁</text>
   </svg>`;
@@ -398,17 +445,20 @@ function buildDestinationMarkerSvgDataUrl(title: string): string {
 }
 
 function buildOriginMarkerSvgDataUrl(title: string): string {
-  const clipped = title.length > 9 ? `${title.slice(0, 9)}…` : title;
-  const svgW = 128;
-  const svgH = 66;
+  const clipped = title.length > 12 ? `${title.slice(0, 12)}…` : title;
+  const svgW = 156;
+  const svgH = 74;
   const cx = svgW / 2;
-  const cy = 46;
+  const cy = 44;
+  const tipY = 70;
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
     <rect x="4" y="2" width="${svgW - 8}" height="22" rx="6" fill="#0f172a"/>
-    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="900" fill="#ffffff">${escapeXml(
+    <text x="${cx}" y="17" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="900" fill="#ffffff">${escapeXml(
       clipped
     )}</text>
+    <polygon points="${cx - 8},${cy + 9} ${cx + 8},${cy + 9} ${cx},${tipY + 1}" fill="#ffffff"/>
+    <polygon points="${cx - 6},${cy + 9} ${cx + 6},${cy + 9} ${cx},${tipY - 1}" fill="#0d9488"/>
     <circle cx="${cx}" cy="${cy}" r="14" fill="#0d9488" stroke="#ffffff" stroke-width="3"/>
     <text x="${cx}" y="${cy + 3.5}" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="900" fill="#ffffff">出発</text>
   </svg>`;
@@ -417,17 +467,20 @@ function buildOriginMarkerSvgDataUrl(title: string): string {
 }
 
 function buildWaypointMarkerSvgDataUrl(index: number, title: string): string {
-  const clipped = title.length > 9 ? `${title.slice(0, 9)}…` : title;
-  const svgW = 124;
-  const svgH = 62;
+  const clipped = title.length > 12 ? `${title.slice(0, 12)}…` : title;
+  const svgW = 148;
+  const svgH = 68;
   const cx = svgW / 2;
-  const cy = 44;
+  const cy = 41;
+  const tipY = 64;
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
     <rect x="4" y="2" width="${svgW - 8}" height="20" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
-    <text x="${cx}" y="16" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="900" fill="#0f172a">${escapeXml(
+    <text x="${cx}" y="16" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="900" fill="#0f172a">${escapeXml(
       clipped
     )}</text>
+    <polygon points="${cx - 7},${cy + 7} ${cx + 7},${cy + 7} ${cx},${tipY + 1}" fill="#ffffff"/>
+    <polygon points="${cx - 5},${cy + 7} ${cx + 5},${cy + 7} ${cx},${tipY - 1}" fill="#d97706"/>
     <circle cx="${cx}" cy="${cy}" r="11.5" fill="#d97706" stroke="#ffffff" stroke-width="2.5"/>
     <text x="${cx}" y="${cy + 4}" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="900" fill="#ffffff">${
       index + 1
@@ -497,7 +550,8 @@ export function CarpoolConvoyLiveMap({
   const [isWakeLockActive, setIsWakeLockActive] = useState(false);
   const [gpsErrorMsg, setGpsErrorMsg] = useState<string | null>(null);
 
-  // Google Maps 制御ステート
+  // Google Maps ＆ 全画面 ＆ 道路ルート制御ステート
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [mapType, setMapType] = useState<"roadmap" | "hybrid">("roadmap");
   const [showTraffic, setShowTraffic] = useState(true);
   const [resolvedDestCoords, setResolvedDestCoords] =
@@ -507,6 +561,11 @@ export function CarpoolConvoyLiveMap({
   const [resolvedWaypointCoords, setResolvedWaypointCoords] = useState<
     Array<GoogleLatLngLiteral | null>
   >([]);
+  const [roadRoute, setRoadRoute] = useState<RoadRouteGeometryResult | null>(
+    null
+  );
+  const [isLoadingRoadRoute, setIsLoadingRoadRoute] = useState(false);
+  const [roadRouteRetryTick, setRoadRouteRetryTick] = useState(0);
   const [googleSdkReady, setGoogleSdkReady] = useState(false);
   const [googleMapAuthFailed, setGoogleMapAuthFailed] = useState(false);
 
@@ -531,18 +590,24 @@ export function CarpoolConvoyLiveMap({
     return localStorage.getItem("iscore_user_name") || "";
   }, [userName]);
 
-  // Google Maps インスタンス参照
-  const mapDomRef = useRef<HTMLDivElement | null>(null);
+  // Google Maps インスタンス参照（全画面切替時も同一DOMを再マウントし再課金を防止）
+  const inlineMapSlotRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenMapSlotRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenDialogRef = useRef<HTMLDivElement | null>(null);
+  const mapHostElRef = useRef<HTMLDivElement | null>(null);
   const gmapsNsRef = useRef<GoogleMapsNamespace | null>(null);
   const mapInstanceRef = useRef<GoogleMapInstance | null>(null);
   const trafficLayerRef = useRef<GoogleTrafficLayerInstance | null>(null);
   const destMarkerRef = useRef<GoogleMarkerInstance | null>(null);
   const originMarkerRef = useRef<GoogleMarkerInstance | null>(null);
   const waypointMarkersRef = useRef<GoogleMarkerInstance[]>([]);
+  const routeCasingPolylineRef = useRef<GooglePolylineInstance | null>(null);
   const routePolylineRef = useRef<GooglePolylineInstance | null>(null);
   const vehicleMarkersRef = useRef<Map<string, GoogleMarkerInstance>>(new Map());
   const userHasInteractedMapRef = useRef(false);
   const hasAutoFittedRef = useRef(false);
+  const lastAutoFitSignatureRef = useRef<string>("");
+  const fitAllPinsOnMapRef = useRef<() => void>(() => {});
 
   // GPS watchPosition & WakeLock 参照
   const watchIdRef = useRef<number | null>(null);
@@ -558,10 +623,11 @@ export function CarpoolConvoyLiveMap({
   const isPollingInFlightRef = useRef(false);
   const pendingRefetchRef = useRef(false);
 
-  // イベント・チーム切替時に自動割当フラグをリセット
+  // イベント・チーム切替時に自動割当・フィットフラグをリセット
   useEffect(() => {
     hasInitializedMyCarRef.current = false;
     hasAutoFittedRef.current = false;
+    lastAutoFitSignatureRef.current = "";
     userHasInteractedMapRef.current = false;
   }, [teamId, eventId, direction]);
 
@@ -634,6 +700,7 @@ export function CarpoolConvoyLiveMap({
   useEffect(() => {
     if (routeRevision > 0) {
       hasAutoFittedRef.current = false;
+      lastAutoFitSignatureRef.current = "";
       userHasInteractedMapRef.current = false;
       void fetchSnapshot();
     }
@@ -1225,8 +1292,17 @@ export function CarpoolConvoyLiveMap({
 
   // サーバー側緯度経度の反映 ＆ 文字列変更時の古い座標クリア
   useEffect(() => {
-    const lat = !effectiveIsDemo ? snapshot?.destination?.latitude : null;
-    const lng = !effectiveIsDemo ? snapshot?.destination?.longitude : null;
+    const canUseSnapshotDestCoords = Boolean(
+      destQuery &&
+        (!effectiveIsDemo ||
+          (snapshot?.destination?.name || "").trim() === destQuery)
+    );
+    const lat = canUseSnapshotDestCoords
+      ? snapshot?.destination?.latitude
+      : null;
+    const lng = canUseSnapshotDestCoords
+      ? snapshot?.destination?.longitude
+      : null;
     if (typeof lat === "number" && typeof lng === "number") {
       setResolvedDestCoords({ lat, lng });
     } else {
@@ -1236,13 +1312,23 @@ export function CarpoolConvoyLiveMap({
     effectiveIsDemo,
     snapshot?.destination?.latitude,
     snapshot?.destination?.longitude,
+    snapshot?.destination?.name,
     destQuery,
     direction,
   ]);
 
   useEffect(() => {
-    const lat = !effectiveIsDemo ? snapshot?.gatherPoint?.latitude : null;
-    const lng = !effectiveIsDemo ? snapshot?.gatherPoint?.longitude : null;
+    const canUseSnapshotOriginCoords = Boolean(
+      originQuery &&
+        (!effectiveIsDemo ||
+          (snapshot?.gatherPoint?.name || "").trim() === originQuery)
+    );
+    const lat = canUseSnapshotOriginCoords
+      ? snapshot?.gatherPoint?.latitude
+      : null;
+    const lng = canUseSnapshotOriginCoords
+      ? snapshot?.gatherPoint?.longitude
+      : null;
     if (typeof lat === "number" && typeof lng === "number") {
       setResolvedOriginCoords({ lat, lng });
     } else {
@@ -1252,6 +1338,7 @@ export function CarpoolConvoyLiveMap({
     effectiveIsDemo,
     snapshot?.gatherPoint?.latitude,
     snapshot?.gatherPoint?.longitude,
+    snapshot?.gatherPoint?.name,
     originQuery,
     direction,
   ]);
@@ -1461,94 +1548,10 @@ export function CarpoolConvoyLiveMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [googleSdkReady, effectiveWaypointsKey, ignoredGeoQueries]);
 
-  // Google Map インスタンス生成
-  useEffect(() => {
-    if (
-      !googleSdkReady ||
-      googleMapAuthFailed ||
-      !isExpanded ||
-      !mapDomRef.current ||
-      !gmapsNsRef.current
-    ) {
-      return;
-    }
-
-    if (!mapInstanceRef.current) {
-      const gmaps = gmapsNsRef.current;
-      const initialCenter = resolvedDestCoords ||
-        resolvedOriginCoords || {
-          lat: 35.5458,
-          lng: 139.6895,
-        };
-      const map = new gmaps.Map(mapDomRef.current, {
-        center: initialCenter,
-        zoom: 13,
-        mapTypeId: mapType,
-        disableDefaultUI: true,
-        zoomControl: true,
-        clickableIcons: false,
-        gestureHandling: "greedy",
-      });
-      map.addListener("dragstart", () => {
-        userHasInteractedMapRef.current = true;
-      });
-      mapInstanceRef.current = map;
-
-      const traffic = new gmaps.TrafficLayer();
-      traffic.setMap(showTraffic ? map : null);
-      trafficLayerRef.current = traffic;
-    }
-  }, [
-    googleSdkReady,
-    googleMapAuthFailed,
-    isExpanded,
-    resolvedDestCoords,
-    resolvedOriginCoords,
-    mapType,
-    showTraffic,
-  ]);
-
-  // 折りたたみ時および画面離脱（アンマウント）時にマーカー・Polyline・TrafficLayer参照を確実解放
-  useEffect(() => {
-    const cleanupMapLayerRefs = () => {
-      destMarkerRef.current?.setMap(null);
-      destMarkerRef.current = null;
-      originMarkerRef.current?.setMap(null);
-      originMarkerRef.current = null;
-      waypointMarkersRef.current.forEach((m) => m.setMap(null));
-      waypointMarkersRef.current = [];
-      routePolylineRef.current?.setMap(null);
-      routePolylineRef.current = null;
-      vehicleMarkersRef.current.forEach((m) => m.setMap(null));
-      vehicleMarkersRef.current.clear();
-      trafficLayerRef.current?.setMap(null);
-      trafficLayerRef.current = null;
-      mapInstanceRef.current = null;
-    };
-
-    if (!isExpanded) {
-      cleanupMapLayerRefs();
-    }
-    return () => {
-      cleanupMapLayerRefs();
-    };
-  }, [isExpanded]);
-
-  // マップ種別 & 渋滞レイヤー切替反映
-  useEffect(() => {
-    if (mapInstanceRef.current) {
-      mapInstanceRef.current.setMapTypeId(mapType);
-    }
-  }, [mapType]);
-
-  useEffect(() => {
-    if (trafficLayerRef.current && mapInstanceRef.current) {
-      trafficLayerRef.current.setMap(showTraffic ? mapInstanceRef.current : null);
-    }
-  }, [showTraffic]);
+  const useRealGoogleMap = Boolean(effectiveApiKey && !googleMapAuthFailed);
 
   // ==========================================
-  // 5. 各号車の表示データ合成 & マーカー同期
+  // 4.5 道路沿いルート形状（OSRM ➔ Valhalla フォールバック + 端末キャッシュ）
   // ==========================================
   const nowRefMs = snapshot?.serverTime || Date.now();
   const activeTargetLabel = (
@@ -1568,6 +1571,344 @@ export function CarpoolConvoyLiveMap({
         (direction === "outbound" ? gatherLocationText : destinationText)) || ""
   ).trim();
 
+  const routeAnchorPoints = useMemo(() => {
+    const stops: Array<{
+      id: string;
+      kind: "origin" | "waypoint" | "destination";
+      label: string;
+      stepLabel: string;
+      coords: GoogleLatLngLiteral | null;
+    }> = [];
+
+    if (activeOriginLabel) {
+      stops.push({
+        id: "origin",
+        kind: "origin",
+        label: activeOriginLabel,
+        stepLabel: direction === "outbound" ? "出発" : "現地発",
+        coords: resolvedOriginCoords,
+      });
+    }
+
+    effectiveWaypoints.forEach((wp, idx) => {
+      stops.push({
+        id: `wp-${idx}`,
+        kind: "waypoint",
+        label: wp.name,
+        stepLabel: `経由${idx + 1}`,
+        coords: resolvedWaypointCoords[idx] ?? null,
+      });
+    });
+
+    if (activeTargetLabel) {
+      stops.push({
+        id: "destination",
+        kind: "destination",
+        label: activeTargetLabel,
+        stepLabel: direction === "outbound" ? "目的地" : "解散",
+        coords: resolvedDestCoords,
+      });
+    }
+
+    return stops;
+  }, [
+    activeOriginLabel,
+    activeTargetLabel,
+    direction,
+    effectiveWaypoints,
+    resolvedOriginCoords,
+    resolvedWaypointCoords,
+    resolvedDestCoords,
+  ]);
+
+  const resolvedAnchorCoords = useMemo(
+    () =>
+      routeAnchorPoints
+        .map((stop) => stop.coords)
+        .filter((c): c is GoogleLatLngLiteral => Boolean(c)),
+    [routeAnchorPoints]
+  );
+
+  const resolvedAnchorCoordsRef = useRef(resolvedAnchorCoords);
+  resolvedAnchorCoordsRef.current = resolvedAnchorCoords;
+
+  const resolvedAnchorKey = useMemo(
+    () => normalizeRouteWaypointsKey(resolvedAnchorCoords),
+    [resolvedAnchorCoords]
+  );
+
+  useEffect(() => {
+    const anchorPoints = resolvedAnchorCoordsRef.current;
+    if (anchorPoints.length < 2 || !resolvedAnchorKey) {
+      setRoadRoute(null);
+      setIsLoadingRoadRoute(false);
+      return;
+    }
+
+    const cacheKey = `${ROAD_ROUTE_CACHE_PREFIX}${resolvedAnchorKey}`;
+    if (roadRouteRetryTick === 0) {
+      try {
+        const rawCached = localStorage.getItem(cacheKey);
+        if (rawCached) {
+          const parsed = JSON.parse(rawCached) as {
+            savedAt?: number;
+            route?: RoadRouteGeometryResult;
+          };
+          if (
+            parsed?.route &&
+            parsed.route.source !== "straight" &&
+            Array.isArray(parsed.route.path) &&
+            parsed.route.path.length >= 2 &&
+            typeof parsed.savedAt === "number" &&
+            Date.now() - parsed.savedAt < ROAD_ROUTE_CACHE_TTL_MS
+          ) {
+            setRoadRoute(parsed.route);
+            setIsLoadingRoadRoute(false);
+            return;
+          }
+        }
+      } catch {
+        // ignore storage error
+      }
+    }
+
+    let cancelled = false;
+    const abortController = new AbortController();
+    setRoadRoute(null);
+    setIsLoadingRoadRoute(true);
+
+    const timerId = window.setTimeout(async () => {
+      try {
+        const pointsParam = anchorPoints
+          .map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`)
+          .join(";");
+        const qs = new URLSearchParams({
+          teamId: teamId || "demo-team",
+          points: pointsParam,
+        });
+        const res = await fetch(
+          `/api/liff/carpool-convoy/route-geometry?${qs.toString()}`,
+          {
+            signal: abortController.signal,
+            cache: "no-store",
+          }
+        );
+        if (cancelled) return;
+        if (!res.ok) {
+          setRoadRoute(buildStraightFallbackRoute(anchorPoints));
+          return;
+        }
+        const data = (await res.json()) as {
+          success?: boolean;
+          route?: RoadRouteGeometryResult;
+        };
+        if (cancelled) return;
+
+        if (
+          data?.success &&
+          data.route &&
+          Array.isArray(data.route.path) &&
+          data.route.path.length >= 2
+        ) {
+          setRoadRoute(data.route);
+          if (data.route.source !== "straight") {
+            try {
+              localStorage.setItem(
+                cacheKey,
+                JSON.stringify({
+                  savedAt: Date.now(),
+                  route: data.route,
+                })
+              );
+            } catch {
+              // ignore storage quota error
+            }
+          }
+        } else {
+          setRoadRoute(buildStraightFallbackRoute(anchorPoints));
+        }
+      } catch {
+        if (!cancelled) {
+          setRoadRoute(buildStraightFallbackRoute(anchorPoints));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingRoadRoute(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      abortController.abort();
+    };
+  }, [teamId, resolvedAnchorKey, roadRouteRetryTick]);
+
+  // Google Map インスタンス生成（永続ホスト要素を使用し全画面切替時の再課金をゼロ化）
+  useEffect(() => {
+    if (
+      !googleSdkReady ||
+      !useRealGoogleMap ||
+      !isExpanded ||
+      !gmapsNsRef.current
+    ) {
+      return;
+    }
+
+    const targetSlot = isFullscreen
+      ? fullscreenMapSlotRef.current
+      : inlineMapSlotRef.current;
+    if (!targetSlot) return;
+
+    if (!mapInstanceRef.current) {
+      const gmaps = gmapsNsRef.current;
+      const hostEl = mapHostElRef.current || document.createElement("div");
+      hostEl.className = "w-full h-full";
+      mapHostElRef.current = hostEl;
+      if (hostEl.parentElement !== targetSlot) {
+        targetSlot.appendChild(hostEl);
+      }
+
+      const initialCenter = resolvedDestCoords ||
+        resolvedOriginCoords || {
+          lat: 35.5458,
+          lng: 139.6895,
+        };
+      const map = new gmaps.Map(hostEl, {
+        center: initialCenter,
+        zoom: 13,
+        mapTypeId: mapType,
+        disableDefaultUI: true,
+        zoomControl: true,
+        clickableIcons: false,
+        gestureHandling: "greedy",
+      });
+      map.addListener("dragstart", () => {
+        userHasInteractedMapRef.current = true;
+      });
+      mapInstanceRef.current = map;
+
+      const traffic = new gmaps.TrafficLayer();
+      traffic.setMap(showTraffic ? map : null);
+      trafficLayerRef.current = traffic;
+    }
+  }, [
+    googleSdkReady,
+    useRealGoogleMap,
+    isExpanded,
+    isFullscreen,
+    resolvedDestCoords,
+    resolvedOriginCoords,
+    mapType,
+    showTraffic,
+  ]);
+
+  // 全画面／インライン切替時に単一の Google Map DOM ノードをスムーズに移設＆リサイズ通知
+  useLayoutEffect(() => {
+    const host = mapHostElRef.current;
+    const map = mapInstanceRef.current;
+    if (!host || !map || !isExpanded || !googleSdkReady || !useRealGoogleMap) {
+      return;
+    }
+
+    const targetSlot = isFullscreen
+      ? fullscreenMapSlotRef.current
+      : inlineMapSlotRef.current;
+    if (targetSlot && host.parentElement !== targetSlot) {
+      targetSlot.appendChild(host);
+    }
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (mapInstanceRef.current) {
+        gmapsNsRef.current?.event?.trigger?.(
+          mapInstanceRef.current,
+          "resize"
+        );
+        if (!userHasInteractedMapRef.current) {
+          fitAllPinsOnMapRef.current();
+        }
+      }
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [isFullscreen, isExpanded, googleSdkReady, useRealGoogleMap]);
+
+  useEffect(() => {
+    if (!isExpanded) {
+      setIsFullscreen(false);
+    }
+  }, [isExpanded]);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || isKeyModalOpen) return;
+      const dialogs = document.querySelectorAll(
+        '[role="dialog"], [aria-modal="true"]'
+      );
+      const topDialog = dialogs[dialogs.length - 1];
+      if (
+        fullscreenDialogRef.current &&
+        topDialog === fullscreenDialogRef.current
+      ) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isFullscreen, isKeyModalOpen]);
+
+  // 折りたたみ時・エラー時・画面離脱（アンマウント）時にマーカー・Polyline・TrafficLayer参照を確実解放
+  useEffect(() => {
+    const cleanupMapLayerRefs = () => {
+      destMarkerRef.current?.setMap(null);
+      destMarkerRef.current = null;
+      originMarkerRef.current?.setMap(null);
+      originMarkerRef.current = null;
+      waypointMarkersRef.current.forEach((m) => m.setMap(null));
+      waypointMarkersRef.current = [];
+      routeCasingPolylineRef.current?.setMap(null);
+      routeCasingPolylineRef.current = null;
+      routePolylineRef.current?.setMap(null);
+      routePolylineRef.current = null;
+      vehicleMarkersRef.current.forEach((m) => m.setMap(null));
+      vehicleMarkersRef.current.clear();
+      trafficLayerRef.current?.setMap(null);
+      trafficLayerRef.current = null;
+      mapInstanceRef.current = null;
+      if (mapHostElRef.current) {
+        mapHostElRef.current.remove();
+        mapHostElRef.current = null;
+      }
+    };
+
+    if (!isExpanded || !useRealGoogleMap) {
+      cleanupMapLayerRefs();
+    }
+    return () => {
+      cleanupMapLayerRefs();
+    };
+  }, [isExpanded, useRealGoogleMap]);
+
+  // マップ種別 & 渋滞レイヤー切替反映
+  useEffect(() => {
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.setMapTypeId(mapType);
+    }
+  }, [mapType]);
+
+  useEffect(() => {
+    if (trafficLayerRef.current && mapInstanceRef.current) {
+      trafficLayerRef.current.setMap(showTraffic ? mapInstanceRef.current : null);
+    }
+  }, [showTraffic]);
+
+  // ==========================================
+  // 5. 各号車の表示データ合成 & マーカー同期
+  // ==========================================
   const enrichedCars = useMemo(() => {
     return cars.map((car) => {
       const live = snapshot?.states[car.carpoolId] || null;
@@ -1646,6 +1987,19 @@ export function CarpoolConvoyLiveMap({
       pointCount += 1;
     }
 
+    if (roadRoute?.path && roadRoute.path.length >= 2) {
+      const maxSamples = 40;
+      const step = Math.max(
+        1,
+        Math.floor(roadRoute.path.length / maxSamples)
+      );
+      for (let i = 0; i < roadRoute.path.length; i += step) {
+        bounds.extend(roadRoute.path[i]);
+        pointCount += 1;
+      }
+      bounds.extend(roadRoute.path[roadRoute.path.length - 1]);
+    }
+
     for (const item of enrichedCars) {
       if (
         item.hasCoords &&
@@ -1659,7 +2013,7 @@ export function CarpoolConvoyLiveMap({
     }
 
     if (pointCount >= 2 && !bounds.isEmpty()) {
-      map.fitBounds(bounds, 52);
+      map.fitBounds(bounds, isFullscreen ? 64 : 44);
     } else if (resolvedDestCoords || resolvedOriginCoords) {
       map.setCenter((resolvedDestCoords || resolvedOriginCoords)!);
       map.setZoom(14);
@@ -1668,22 +2022,36 @@ export function CarpoolConvoyLiveMap({
     resolvedDestCoords,
     resolvedOriginCoords,
     resolvedWaypointCoords,
+    roadRoute?.path,
     enrichedCars,
+    isFullscreen,
   ]);
+
+  fitAllPinsOnMapRef.current = fitAllPinsOnMap;
+
+  const focusPointOnMap = useCallback(
+    (coords: GoogleLatLngLiteral | null, zoom = 15) => {
+      if (!coords || !mapInstanceRef.current) return;
+      userHasInteractedMapRef.current = true;
+      mapInstanceRef.current.panTo(coords);
+      mapInstanceRef.current.setZoom(zoom);
+    },
+    []
+  );
 
   // Google Maps マーカー・ルートライン差分更新（マップ再読込ゼロ）
   useEffect(() => {
     const map = mapInstanceRef.current;
     const gmaps = gmapsNsRef.current;
-    if (!map || !gmaps || !googleSdkReady || googleMapAuthFailed) return;
+    if (!map || !gmaps || !googleSdkReady || !useRealGoogleMap) return;
 
     // 出発地マーカー更新
     if (resolvedOriginCoords) {
       const originTitle = activeOriginLabel || "出発地";
       const originIcon: GoogleMarkerIconSpec = {
         url: buildOriginMarkerSvgDataUrl(originTitle),
-        scaledSize: new gmaps.Size(128, 66),
-        anchor: new gmaps.Point(64, 46),
+        scaledSize: new gmaps.Size(156, 74),
+        anchor: new gmaps.Point(78, 70),
       };
       if (!originMarkerRef.current) {
         originMarkerRef.current = new gmaps.Marker({
@@ -1710,8 +2078,8 @@ export function CarpoolConvoyLiveMap({
       if (!coords) return;
       const wpIcon: GoogleMarkerIconSpec = {
         url: buildWaypointMarkerSvgDataUrl(idx, wp.name),
-        scaledSize: new gmaps.Size(124, 62),
-        anchor: new gmaps.Point(62, 44),
+        scaledSize: new gmaps.Size(148, 68),
+        anchor: new gmaps.Point(74, 64),
       };
       const mk = new gmaps.Marker({
         position: coords,
@@ -1728,8 +2096,8 @@ export function CarpoolConvoyLiveMap({
       const destTitle = activeTargetLabel || "目的地";
       const destIcon: GoogleMarkerIconSpec = {
         url: buildDestinationMarkerSvgDataUrl(destTitle),
-        scaledSize: new gmaps.Size(128, 66),
-        anchor: new gmaps.Point(64, 46),
+        scaledSize: new gmaps.Size(156, 74),
+        anchor: new gmaps.Point(78, 70),
       };
       if (!destMarkerRef.current) {
         destMarkerRef.current = new gmaps.Marker({
@@ -1748,32 +2116,129 @@ export function CarpoolConvoyLiveMap({
       destMarkerRef.current = null;
     }
 
-    // ルート案内ライン（Polyline）更新
-    const routePath: GoogleLatLngLiteral[] = [];
-    if (resolvedOriginCoords) routePath.push(resolvedOriginCoords);
-    for (const wpPt of resolvedWaypointCoords) {
-      if (wpPt) routePath.push(wpPt);
-    }
-    if (resolvedDestCoords) routePath.push(resolvedDestCoords);
+    // 道路沿いルート案内ライン（外縁ケーシング＋内線＋進行方向矢印）更新
+    const hasRoadPolyline = Boolean(
+      roadRoute && roadRoute.path.length >= 2 && roadRoute.source !== "straight"
+    );
 
-    const lineColor = direction === "outbound" ? "#0d9488" : "#d97706";
-    if (routePath.length >= 2) {
-      if (!routePolylineRef.current) {
-        routePolylineRef.current = new gmaps.Polyline({
-          path: routePath,
+    if (hasRoadPolyline && roadRoute) {
+      const casingColor = direction === "outbound" ? "#1e3a8a" : "#78350f";
+      const innerColor = direction === "outbound" ? "#1A73E8" : "#f59e0b";
+      const arrowIcons: GooglePolylineIconSequence[] | null = gmaps.SymbolPath
+        ?.FORWARD_CLOSED_ARROW
+        ? [
+            {
+              icon: {
+                path: gmaps.SymbolPath.FORWARD_CLOSED_ARROW,
+                scale: 2.2,
+                strokeColor: "#ffffff",
+                strokeOpacity: 1,
+                strokeWeight: 1,
+                fillColor: "#ffffff",
+                fillOpacity: 1,
+              },
+              offset: "48px",
+              repeat: "96px",
+            },
+          ]
+        : null;
+
+      if (!routeCasingPolylineRef.current) {
+        routeCasingPolylineRef.current = new gmaps.Polyline({
+          path: roadRoute.path,
           map,
-          strokeColor: lineColor,
-          strokeOpacity: 0.85,
-          strokeWeight: 4,
-          geodesic: true,
+          strokeColor: casingColor,
+          strokeOpacity: 0.92,
+          strokeWeight: 9,
+          geodesic: false,
+          zIndex: 20,
         });
       } else {
-        routePolylineRef.current.setPath(routePath);
-        routePolylineRef.current.setOptions?.({ strokeColor: lineColor });
+        routeCasingPolylineRef.current.setPath(roadRoute.path);
+        routeCasingPolylineRef.current.setOptions?.({
+          strokeColor: casingColor,
+          strokeOpacity: 0.92,
+          strokeWeight: 9,
+          geodesic: false,
+          zIndex: 20,
+          icons: null,
+        });
       }
-    } else if (routePolylineRef.current) {
-      routePolylineRef.current.setMap(null);
-      routePolylineRef.current = null;
+
+      if (!routePolylineRef.current) {
+        routePolylineRef.current = new gmaps.Polyline({
+          path: roadRoute.path,
+          map,
+          strokeColor: innerColor,
+          strokeOpacity: 1,
+          strokeWeight: 5,
+          geodesic: false,
+          zIndex: 21,
+          icons: arrowIcons,
+        });
+      } else {
+        routePolylineRef.current.setPath(roadRoute.path);
+        routePolylineRef.current.setOptions?.({
+          strokeColor: innerColor,
+          strokeOpacity: 1,
+          strokeWeight: 5,
+          geodesic: false,
+          zIndex: 21,
+          icons: arrowIcons,
+        });
+      }
+    } else if (resolvedAnchorCoords.length >= 2) {
+      if (routeCasingPolylineRef.current) {
+        routeCasingPolylineRef.current.setMap(null);
+        routeCasingPolylineRef.current = null;
+      }
+
+      const dashColor = direction === "outbound" ? "#1A73E8" : "#d97706";
+      const dashedIcons: GooglePolylineIconSequence[] = [
+        {
+          icon: {
+            path: "M 0,-1 0,1",
+            strokeColor: dashColor,
+            strokeOpacity: 0.85,
+            strokeWeight: 3.5,
+            scale: 3.5,
+          },
+          offset: "0",
+          repeat: "16px",
+        },
+      ];
+
+      if (!routePolylineRef.current) {
+        routePolylineRef.current = new gmaps.Polyline({
+          path: resolvedAnchorCoords,
+          map,
+          strokeColor: dashColor,
+          strokeOpacity: 0,
+          strokeWeight: 3.5,
+          geodesic: true,
+          zIndex: 20,
+          icons: dashedIcons,
+        });
+      } else {
+        routePolylineRef.current.setPath(resolvedAnchorCoords);
+        routePolylineRef.current.setOptions?.({
+          strokeColor: dashColor,
+          strokeOpacity: 0,
+          strokeWeight: 3.5,
+          geodesic: true,
+          zIndex: 20,
+          icons: dashedIcons,
+        });
+      }
+    } else {
+      if (routeCasingPolylineRef.current) {
+        routeCasingPolylineRef.current.setMap(null);
+        routeCasingPolylineRef.current = null;
+      }
+      if (routePolylineRef.current) {
+        routePolylineRef.current.setMap(null);
+        routePolylineRef.current = null;
+      }
     }
 
     // ①〜N号車マーカー更新
@@ -1808,8 +2273,8 @@ export function CarpoolConvoyLiveMap({
           isSelected,
           isMine,
         }),
-        scaledSize: new gmaps.Size(104, 66),
-        anchor: new gmaps.Point(52, 46),
+        scaledSize: new gmaps.Size(116, 72),
+        anchor: new gmaps.Point(58, 69),
       };
       const zIdx = isSelected ? 200 : isMine ? 150 : 100 - item.car.carNumber;
 
@@ -1841,18 +2306,28 @@ export function CarpoolConvoyLiveMap({
       }
     });
 
-    // 初回のみ全体が収まるよう自動ズーム
-    if (!hasAutoFittedRef.current && !userHasInteractedMapRef.current) {
-      if (resolvedDestCoords || resolvedOriginCoords || activeIds.size > 0) {
-        hasAutoFittedRef.current = true;
-        fitAllPinsOnMap();
-      }
+    // 未操作時はルート解決完了・停止地点更新に合わせて全体が収まるよう自動ズーム
+    const fitSignature = `${resolvedAnchorKey}|${
+      roadRoute?.source || "none"
+    }|${activeIds.size > 0 ? "cars" : "nocars"}`;
+    if (
+      !userHasInteractedMapRef.current &&
+      (resolvedDestCoords || resolvedOriginCoords || activeIds.size > 0) &&
+      (!hasAutoFittedRef.current ||
+        lastAutoFitSignatureRef.current !== fitSignature)
+    ) {
+      hasAutoFittedRef.current = true;
+      lastAutoFitSignatureRef.current = fitSignature;
+      fitAllPinsOnMap();
     }
   }, [
     enrichedCars,
     resolvedDestCoords,
     resolvedOriginCoords,
     resolvedWaypointCoords,
+    resolvedAnchorCoords,
+    resolvedAnchorKey,
+    roadRoute,
     effectiveWaypoints,
     activeTargetLabel,
     activeOriginLabel,
@@ -1860,7 +2335,7 @@ export function CarpoolConvoyLiveMap({
     selectedCarNumber,
     myCarpoolId,
     googleSdkReady,
-    googleMapAuthFailed,
+    useRealGoogleMap,
     fitAllPinsOnMap,
   ]);
 
@@ -1947,6 +2422,7 @@ export function CarpoolConvoyLiveMap({
       );
       setIsKeyModalOpen(false);
       hasAutoFittedRef.current = false;
+      lastAutoFitSignatureRef.current = "";
       toast.success(
         apiKeyInput.trim()
           ? "Google Maps APIキーを保存しました！地図を切り替えます"
@@ -1972,7 +2448,510 @@ export function CarpoolConvoyLiveMap({
     enrichedCars[0] ||
     null;
 
-  const useRealGoogleMap = Boolean(effectiveApiKey && !googleMapAuthFailed);
+  const hasRouteSummary = Boolean(roadRoute && roadRoute.distanceMeters > 0);
+  const isRoadGeometryReal = Boolean(
+    roadRoute && roadRoute.source !== "straight" && roadRoute.path.length >= 2
+  );
+  const routeDistanceLabel =
+    roadRoute && roadRoute.distanceMeters > 0
+      ? formatRouteDistanceLabel(roadRoute.distanceMeters)
+      : "";
+  const routeDurationLabel =
+    roadRoute && roadRoute.durationSeconds > 0
+      ? formatRouteDurationLabel(roadRoute.durationSeconds)
+      : "";
+
+  const renderMapToolbar = (compactFullscreen: boolean) => (
+    <div className="px-3 py-2 bg-muted/60 flex flex-wrap items-center justify-between gap-2">
+      {useRealGoogleMap ? (
+        <>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="inline-flex rounded-xl border border-border bg-card shadow-2xs overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setMapType("roadmap")}
+                className={`px-2.5 py-1.5 text-xs cursor-pointer ${
+                  mapType === "roadmap"
+                    ? "bg-[#0f172a] text-white font-black"
+                    : "bg-card text-foreground font-bold hover:bg-muted"
+                }`}
+              >
+                地図
+              </button>
+              <button
+                type="button"
+                onClick={() => setMapType("hybrid")}
+                className={`px-2.5 py-1.5 text-xs cursor-pointer ${
+                  mapType === "hybrid"
+                    ? "bg-[#0f172a] text-white font-black"
+                    : "bg-card text-foreground font-bold hover:bg-muted"
+                }`}
+              >
+                航空写真
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowTraffic((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs shadow-2xs cursor-pointer ${
+                showTraffic
+                  ? "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300 font-black"
+                  : "border-border bg-card text-muted-foreground font-bold hover:bg-muted"
+              }`}
+            >
+              🚦 渋滞 {showTraffic ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                userHasInteractedMapRef.current = false;
+                fitAllPinsOnMap();
+              }}
+              className="px-2.5 py-1.5 rounded-xl border border-border bg-card hover:bg-muted text-foreground text-xs font-black shadow-2xs flex items-center gap-1 cursor-pointer"
+            >
+              <Crosshair className="w-3.5 h-3.5 text-[#1A73E8]" />
+              <span>全体</span>
+            </button>
+
+            {!compactFullscreen && (
+              <button
+                type="button"
+                onClick={() => setIsFullscreen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-black shadow-2xs flex items-center gap-1 cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-teal-400" />
+                <span>全画面</span>
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <span className="px-2.5 py-1 rounded-xl bg-[#0f172a] text-white text-[11px] font-black shadow-2xs">
+            {googleMapAuthFailed
+              ? "⚠️ APIキー制限を確認してください（レーダー表示中）"
+              : "📡 隊列レーダー表示中"}
+          </span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {canManageMapsKey && (
+              <button
+                type="button"
+                onClick={() => {
+                  setApiKeyInput(snapshot?.googleMapsApiKey || "");
+                  setIsKeyModalOpen(true);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-[11px] font-black shadow-2xs flex items-center gap-1 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>Googleマップを有効化</span>
+              </button>
+            )}
+            {!compactFullscreen && (
+              <button
+                type="button"
+                onClick={() => setIsFullscreen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-black shadow-2xs flex items-center gap-1 cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-teal-400" />
+                <span>全画面</span>
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  const renderRoadStatusFloatingBadge = () => {
+    if (!useRealGoogleMap) return null;
+    if (isLoadingRoadRoute) {
+      return (
+        <div className="absolute top-2.5 left-2.5 pointer-events-none px-2.5 py-1 rounded-xl border border-[#cbd5e1] bg-white text-[#0f172a] text-[11px] font-black shadow-xs flex items-center gap-1.5">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1A73E8]" />
+          <span>道路ルート計算中...</span>
+        </div>
+      );
+    }
+    if (roadRoute?.source === "straight" && resolvedAnchorCoords.length >= 2) {
+      return (
+        <div className="absolute top-2.5 left-2.5 flex items-center gap-1 px-2.5 py-1 rounded-xl border border-[#cbd5e1] bg-white text-[#0f172a] text-[11px] font-black shadow-xs">
+          <span>📏 直線表示</span>
+          <button
+            type="button"
+            onClick={() => setRoadRouteRetryTick((n) => n + 1)}
+            className="ml-1 px-1.5 py-0.5 rounded-lg bg-[#eff6ff] hover:bg-[#dbeafe] text-[#1A73E8] inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>再取得</span>
+          </button>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  const renderStopChipsBar = () => {
+    if (routeAnchorPoints.length === 0) return null;
+    return (
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+        {routeAnchorPoints.map((stop, idx) => {
+          const canFocusStop = Boolean(useRealGoogleMap && stop.coords);
+          const badgeClass =
+            stop.kind === "origin"
+              ? "bg-teal-600 text-white"
+              : stop.kind === "waypoint"
+              ? "bg-amber-500 text-slate-950"
+              : "bg-rose-600 text-white";
+          return (
+            <React.Fragment key={stop.id}>
+              {idx > 0 && (
+                <span className="text-[11px] font-black text-muted-foreground shrink-0">
+                  ➔
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={!canFocusStop}
+                onClick={() => {
+                  if (stop.coords) {
+                    focusPointOnMap(stop.coords, 15);
+                  }
+                }}
+                title={
+                  canFocusStop
+                    ? `「${stop.label}」に地図をフォーカス`
+                    : stop.label
+                }
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border border-border bg-muted/50 text-[11px] font-bold text-foreground shrink-0 transition-colors ${
+                  canFocusStop
+                    ? "hover:bg-muted cursor-pointer active:scale-95"
+                    : "cursor-default"
+                }`}
+              >
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-black leading-none ${badgeClass}`}
+                >
+                  {stop.stepLabel}
+                </span>
+                <span className="max-w-[140px] truncate">{stop.label}</span>
+              </button>
+            </React.Fragment>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderRadarSvg = () => (
+    <svg
+      viewBox="0 0 520 300"
+      className="w-full h-full block"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <rect x="0" y="0" width="520" height="300" fill="#e8ecef" />
+      <polygon points="365,0 520,0 520,165 395,145" fill="#d1fae5" />
+      <path
+        d="M 350,0 C 372,85 405,155 520,210 L 520,175 C 425,130 398,75 378,0 Z"
+        fill="#bae6fd"
+      />
+      <g stroke="#ffffff" strokeWidth="5" fill="none">
+        <path d="M 0,72 L 385,72" />
+        <path d="M 120,0 L 120,300" />
+        <path d="M 255,0 L 255,300" />
+        <path d="M 0,242 L 450,242" />
+      </g>
+
+      {/* ルートガイドライン */}
+      <path
+        d="M 52,248 C 130,235 175,180 255,158 C 330,138 375,105 450,62"
+        stroke="#cbd5e1"
+        strokeWidth="12"
+        strokeLinecap="round"
+        fill="none"
+      />
+      <path
+        d="M 52,248 C 130,235 175,180 255,158 C 330,138 375,105 450,62"
+        stroke="#fde68a"
+        strokeWidth="8"
+        strokeLinecap="round"
+        fill="none"
+      />
+
+      {/* 出発地 */}
+      <g transform="translate(52, 248)">
+        <circle
+          cx="0"
+          cy="0"
+          r="8"
+          fill="#0d9488"
+          stroke="#ffffff"
+          strokeWidth="2.5"
+        />
+        <rect
+          x="-44"
+          y="11"
+          width="126"
+          height="20"
+          rx="5"
+          fill="#ffffff"
+          stroke="#0d9488"
+          strokeWidth="1.5"
+        />
+        <text
+          x="19"
+          y="25"
+          textAnchor="middle"
+          fontSize="10.5"
+          fontWeight="800"
+          fill="#0f172a"
+        >
+          {activeOriginLabel
+            ? activeOriginLabel.length > 10
+              ? `${activeOriginLabel.slice(0, 10)}…`
+              : activeOriginLabel
+            : "出発地未設定"}
+        </text>
+      </g>
+
+      {/* 経由地ピン */}
+      {effectiveWaypoints.map((wp, idx) => {
+        const t = (idx + 1) / (effectiveWaypoints.length + 1);
+        const cubicPt = (
+          p0: [number, number],
+          p1: [number, number],
+          p2: [number, number],
+          p3: [number, number],
+          s: number
+        ) => {
+          const o = 1 - s;
+          return {
+            x: Math.round(
+              o * o * o * p0[0] +
+                3 * o * o * s * p1[0] +
+                3 * o * s * s * p2[0] +
+                s * s * s * p3[0]
+            ),
+            y: Math.round(
+              o * o * o * p0[1] +
+                3 * o * o * s * p1[1] +
+                3 * o * s * s * p2[1] +
+                s * s * s * p3[1]
+            ),
+          };
+        };
+        const pt =
+          t <= 0.5
+            ? cubicPt(
+                [52, 248],
+                [130, 235],
+                [175, 180],
+                [255, 158],
+                t * 2
+              )
+            : cubicPt(
+                [255, 158],
+                [330, 138],
+                [375, 105],
+                [450, 62],
+                (t - 0.5) * 2
+              );
+        const clippedWp =
+          wp.name.length > 8 ? `${wp.name.slice(0, 8)}…` : wp.name;
+        return (
+          <g
+            key={`radar-wp-${idx}-${wp.name}`}
+            transform={`translate(${pt.x}, ${pt.y})`}
+          >
+            <circle
+              cx="0"
+              cy="0"
+              r="9"
+              fill="#d97706"
+              stroke="#ffffff"
+              strokeWidth="2"
+            />
+            <text
+              x="0"
+              y="3.5"
+              textAnchor="middle"
+              fontSize="10"
+              fontWeight="900"
+              fill="#ffffff"
+            >
+              {idx + 1}
+            </text>
+            <rect
+              x="-44"
+              y="12"
+              width="88"
+              height="17"
+              rx="4"
+              fill="#fffbeb"
+              stroke="#d97706"
+              strokeWidth="1.5"
+            />
+            <text
+              x="0"
+              y="23.5"
+              textAnchor="middle"
+              fontSize="9.5"
+              fontWeight="800"
+              fill="#0f172a"
+            >
+              {clippedWp}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* 🏁 目的地 */}
+      <g transform="translate(450, 62)">
+        <circle
+          cx="0"
+          cy="0"
+          r="14"
+          fill="#dc2626"
+          stroke="#ffffff"
+          strokeWidth="3"
+        />
+        <text
+          x="0"
+          y="5"
+          textAnchor="middle"
+          fontSize="13"
+          fontWeight="900"
+          fill="#ffffff"
+        >
+          🏁
+        </text>
+        <rect
+          x="-98"
+          y="-34"
+          width="142"
+          height="20"
+          rx="5"
+          fill="#0f172a"
+        />
+        <text
+          x="-27"
+          y="-20"
+          textAnchor="middle"
+          fontSize="11"
+          fontWeight="900"
+          fill="#ffffff"
+        >
+          {activeTargetLabel
+            ? activeTargetLabel.length > 10
+              ? `${activeTargetLabel.slice(0, 10)}…`
+              : activeTargetLabel
+            : "目的地未設定"}
+        </text>
+      </g>
+
+      {/* レーダー上の各号車ピン */}
+      {enrichedCars.map((item, idx) => {
+        if (
+          !item.live ||
+          (!item.live.isSharing && item.live.status !== "arrived")
+        ) {
+          return null;
+        }
+        const progress =
+          item.live.status === "arrived"
+            ? 0.94
+            : item.distanceInfo
+            ? Math.max(
+                0.14,
+                Math.min(0.88, 1 - item.distanceInfo.roadKm / 18)
+              )
+            : Math.min(0.84, 0.25 + idx * 0.18);
+
+        const x = Math.round(52 + (450 - 52) * progress);
+        const y = Math.round(
+          248 +
+            (62 - 248) * progress -
+            Math.sin(progress * Math.PI) * 22 +
+            (idx % 2 === 0 ? -6 : 8)
+        );
+        const isSelected = item.car.carNumber === selectedCarNumber;
+        const isMine = item.car.carpoolId === myCarpoolId;
+
+        return (
+          <g
+            key={item.car.carpoolId}
+            transform={`translate(${x}, ${y})`}
+            className="cursor-pointer"
+            onClick={() => setSelectedCarNumber(item.car.carNumber)}
+          >
+            {isSelected && (
+              <circle
+                cx="0"
+                cy="0"
+                r="20"
+                fill="none"
+                stroke="#0f172a"
+                strokeWidth="3"
+              />
+            )}
+            {isMine && (
+              <circle
+                cx="0"
+                cy="0"
+                r="16.5"
+                fill="none"
+                stroke="#14b8a6"
+                strokeWidth="3"
+              />
+            )}
+            <circle
+              cx="0"
+              cy="0"
+              r="13"
+              fill={item.visual.pinFill}
+              stroke="#ffffff"
+              strokeWidth="2.5"
+            />
+            <text
+              x="0"
+              y="4.5"
+              textAnchor="middle"
+              fontSize="12"
+              fontWeight="900"
+              fill="#ffffff"
+            >
+              {item.car.carNumber}
+            </text>
+            <g transform="translate(0, -25)">
+              <rect
+                x="-42"
+                y="-10"
+                width="84"
+                height="19"
+                rx="5"
+                fill="#ffffff"
+                stroke={item.visual.pinFill}
+                strokeWidth="2"
+              />
+              <text
+                x="0"
+                y="3"
+                textAnchor="middle"
+                fontSize="11"
+                fontWeight="900"
+                fill="#0f172a"
+              >
+                {item.visual.shortLabel}
+              </text>
+            </g>
+          </g>
+        );
+      })}
+    </svg>
+  );
 
   return (
     <>
@@ -2011,6 +2990,18 @@ export function CarpoolConvoyLiveMap({
               </button>
             )}
 
+            {isExpanded && (
+              <button
+                type="button"
+                onClick={() => setIsFullscreen(true)}
+                title="全画面で大きく見る"
+                className="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 text-[11px] font-black flex items-center gap-1 cursor-pointer"
+              >
+                <Maximize2 className="w-3 h-3 text-teal-400" />
+                <span className="hidden sm:inline">全画面</span>
+              </button>
+            )}
+
             {canManageMapsKey &&
               snapshot?.googleMapsKeySource !== "env" && (
                 <button
@@ -2044,11 +3035,14 @@ export function CarpoolConvoyLiveMap({
 
         {isExpanded && (
           <div className="divide-y divide-border">
-            {/* ==================== 1. マップ表示領域 ==================== */}
-            <div className="relative h-[300px] sm:h-[340px] w-full bg-[#e8ecef] select-none">
+            {/* ==================== 0. マップ操作ツールバー（地図上に被せない外枠配置） ==================== */}
+            {renderMapToolbar(false)}
+
+            {/* ==================== 1. 大画面マップ表示領域（420px / sm 500px・地図上オーバーレイなし） ==================== */}
+            <div className="relative h-[420px] sm:h-[500px] w-full bg-[#e8ecef] select-none">
               {useRealGoogleMap ? (
                 <>
-                  <div ref={mapDomRef} className="w-full h-full" />
+                  <div ref={inlineMapSlotRef} className="w-full h-full" />
                   {!googleSdkReady && (
                     <div className="absolute inset-0 bg-muted flex flex-col items-center justify-center gap-2 text-muted-foreground">
                       <Loader2 className="w-6 h-6 animate-spin text-primary" />
@@ -2057,433 +3051,116 @@ export function CarpoolConvoyLiveMap({
                       </span>
                     </div>
                   )}
-
-                  {/* 左上オーバーレイ：地図/航空写真 ＋ 渋滞表示 ＋ 全体表示 */}
-                  <div className="absolute top-2.5 left-2.5 right-2.5 flex flex-wrap items-center justify-between gap-1.5 pointer-events-none">
-                    <div className="flex items-center gap-1.5 pointer-events-auto">
-                      <div className="inline-flex rounded-xl border border-[#cbd5e1] bg-white shadow-xs overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => setMapType("roadmap")}
-                          className={`px-2.5 py-1.5 text-xs cursor-pointer ${
-                            mapType === "roadmap"
-                              ? "bg-[#0f172a] text-white font-black"
-                              : "bg-white text-[#334155] font-bold"
-                          }`}
-                        >
-                          地図
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setMapType("hybrid")}
-                          className={`px-2.5 py-1.5 text-xs cursor-pointer ${
-                            mapType === "hybrid"
-                              ? "bg-[#0f172a] text-white font-black"
-                              : "bg-white text-[#334155] font-bold"
-                          }`}
-                        >
-                          航空写真
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowTraffic((v) => !v)}
-                        className={`px-2.5 py-1.5 rounded-xl border text-xs shadow-xs cursor-pointer ${
-                          showTraffic
-                            ? "border-[#dc2626] bg-[#fef2f2] text-[#b91c1c] font-black"
-                            : "border-[#cbd5e1] bg-white text-[#475569] font-bold"
-                        }`}
-                      >
-                        🚦 渋滞 {showTraffic ? "ON" : "OFF"}
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        userHasInteractedMapRef.current = false;
-                        fitAllPinsOnMap();
-                      }}
-                      className="pointer-events-auto px-2.5 py-1.5 rounded-xl border border-[#cbd5e1] bg-white text-[#0f172a] text-xs font-black shadow-xs flex items-center gap-1 cursor-pointer"
-                    >
-                      <Crosshair className="w-3.5 h-3.5 text-[#1A73E8]" />
-                      <span>全体</span>
-                    </button>
-                  </div>
+                  {renderRoadStatusFloatingBadge()}
                 </>
               ) : (
-                /* APIキー未設定時・認証エラー時でも止まらないソリッド隊列レーダーマップ */
                 <div className="w-full h-full relative bg-[#eef2f6]">
-                  <svg
-                    viewBox="0 0 520 300"
-                    className="w-full h-full block"
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    <rect x="0" y="0" width="520" height="300" fill="#e8ecef" />
-                    <polygon points="365,0 520,0 520,165 395,145" fill="#d1fae5" />
-                    <path
-                      d="M 350,0 C 372,85 405,155 520,210 L 520,175 C 425,130 398,75 378,0 Z"
-                      fill="#bae6fd"
-                    />
-                    <g stroke="#ffffff" strokeWidth="5" fill="none">
-                      <path d="M 0,72 L 385,72" />
-                      <path d="M 120,0 L 120,300" />
-                      <path d="M 255,0 L 255,300" />
-                      <path d="M 0,242 L 450,242" />
-                    </g>
-
-                    {/* ルートガイドライン */}
-                    <path
-                      d="M 52,248 C 130,235 175,180 255,158 C 330,138 375,105 450,62"
-                      stroke="#cbd5e1"
-                      strokeWidth="12"
-                      strokeLinecap="round"
-                      fill="none"
-                    />
-                    <path
-                      d="M 52,248 C 130,235 175,180 255,158 C 330,138 375,105 450,62"
-                      stroke="#fde68a"
-                      strokeWidth="8"
-                      strokeLinecap="round"
-                      fill="none"
-                    />
-
-                    {/* 出発地 */}
-                    <g transform="translate(52, 248)">
-                      <circle
-                        cx="0"
-                        cy="0"
-                        r="8"
-                        fill="#0d9488"
-                        stroke="#ffffff"
-                        strokeWidth="2.5"
-                      />
-                      <rect
-                        x="-44"
-                        y="11"
-                        width="116"
-                        height="20"
-                        rx="5"
-                        fill="#ffffff"
-                        stroke="#0d9488"
-                        strokeWidth="1.5"
-                      />
-                      <text
-                        x="14"
-                        y="25"
-                        textAnchor="middle"
-                        fontSize="10.5"
-                        fontWeight="800"
-                        fill="#0f172a"
-                      >
-                        {activeOriginLabel
-                          ? activeOriginLabel.length > 9
-                            ? `${activeOriginLabel.slice(0, 9)}…`
-                            : activeOriginLabel
-                          : "出発地未設定"}
-                      </text>
-                    </g>
-
-                    {/* 経由地ピン */}
-                    {effectiveWaypoints.map((wp, idx) => {
-                      const t = (idx + 1) / (effectiveWaypoints.length + 1);
-                      const cubicPt = (
-                        p0: [number, number],
-                        p1: [number, number],
-                        p2: [number, number],
-                        p3: [number, number],
-                        s: number
-                      ) => {
-                        const o = 1 - s;
-                        return {
-                          x: Math.round(
-                            o * o * o * p0[0] +
-                              3 * o * o * s * p1[0] +
-                              3 * o * s * s * p2[0] +
-                              s * s * s * p3[0]
-                          ),
-                          y: Math.round(
-                            o * o * o * p0[1] +
-                              3 * o * o * s * p1[1] +
-                              3 * o * s * s * p2[1] +
-                              s * s * s * p3[1]
-                          ),
-                        };
-                      };
-                      const pt =
-                        t <= 0.5
-                          ? cubicPt(
-                              [52, 248],
-                              [130, 235],
-                              [175, 180],
-                              [255, 158],
-                              t * 2
-                            )
-                          : cubicPt(
-                              [255, 158],
-                              [330, 138],
-                              [375, 105],
-                              [450, 62],
-                              (t - 0.5) * 2
-                            );
-                      const clippedWp =
-                        wp.name.length > 7
-                          ? `${wp.name.slice(0, 7)}…`
-                          : wp.name;
-                      return (
-                        <g
-                          key={`radar-wp-${idx}-${wp.name}`}
-                          transform={`translate(${pt.x}, ${pt.y})`}
-                        >
-                          <circle
-                            cx="0"
-                            cy="0"
-                            r="9"
-                            fill="#d97706"
-                            stroke="#ffffff"
-                            strokeWidth="2"
-                          />
-                          <text
-                            x="0"
-                            y="3.5"
-                            textAnchor="middle"
-                            fontSize="10"
-                            fontWeight="900"
-                            fill="#ffffff"
-                          >
-                            {idx + 1}
-                          </text>
-                          <rect
-                            x="-40"
-                            y="12"
-                            width="80"
-                            height="17"
-                            rx="4"
-                            fill="#fffbeb"
-                            stroke="#d97706"
-                            strokeWidth="1.5"
-                          />
-                          <text
-                            x="0"
-                            y="23.5"
-                            textAnchor="middle"
-                            fontSize="9.5"
-                            fontWeight="800"
-                            fill="#0f172a"
-                          >
-                            {clippedWp}
-                          </text>
-                        </g>
-                      );
-                    })}
-
-                    {/* 🏁 目的地 */}
-                    <g transform="translate(450, 62)">
-                      <circle
-                        cx="0"
-                        cy="0"
-                        r="14"
-                        fill="#dc2626"
-                        stroke="#ffffff"
-                        strokeWidth="3"
-                      />
-                      <text
-                        x="0"
-                        y="5"
-                        textAnchor="middle"
-                        fontSize="13"
-                        fontWeight="900"
-                        fill="#ffffff"
-                      >
-                        🏁
-                      </text>
-                      <rect
-                        x="-90"
-                        y="-34"
-                        width="130"
-                        height="20"
-                        rx="5"
-                        fill="#0f172a"
-                      />
-                      <text
-                        x="-25"
-                        y="-20"
-                        textAnchor="middle"
-                        fontSize="11"
-                        fontWeight="900"
-                        fill="#ffffff"
-                      >
-                        {activeTargetLabel
-                          ? activeTargetLabel.length > 9
-                            ? `${activeTargetLabel.slice(0, 9)}…`
-                            : activeTargetLabel
-                          : "目的地未設定"}
-                      </text>
-                    </g>
-
-                    {/* レーダー上の各号車ピン */}
-                    {enrichedCars.map((item, idx) => {
-                      if (!item.live || (!item.live.isSharing && item.live.status !== "arrived")) {
-                        return null;
-                      }
-                      const progress =
-                        item.live.status === "arrived"
-                          ? 0.94
-                          : item.distanceInfo
-                          ? Math.max(
-                              0.14,
-                              Math.min(0.88, 1 - item.distanceInfo.roadKm / 18)
-                            )
-                          : Math.min(0.84, 0.25 + idx * 0.18);
-
-                      const x = Math.round(52 + (450 - 52) * progress);
-                      const y = Math.round(
-                        248 +
-                          (62 - 248) * progress -
-                          Math.sin(progress * Math.PI) * 22 +
-                          (idx % 2 === 0 ? -6 : 8)
-                      );
-                      const isSelected = item.car.carNumber === selectedCarNumber;
-                      const isMine = item.car.carpoolId === myCarpoolId;
-
-                      return (
-                        <g
-                          key={item.car.carpoolId}
-                          transform={`translate(${x}, ${y})`}
-                          className="cursor-pointer"
-                          onClick={() => setSelectedCarNumber(item.car.carNumber)}
-                        >
-                          {isSelected && (
-                            <circle
-                              cx="0"
-                              cy="0"
-                              r="20"
-                              fill="none"
-                              stroke="#0f172a"
-                              strokeWidth="3"
-                            />
-                          )}
-                          {isMine && (
-                            <circle
-                              cx="0"
-                              cy="0"
-                              r="16.5"
-                              fill="none"
-                              stroke="#14b8a6"
-                              strokeWidth="3"
-                            />
-                          )}
-                          <circle
-                            cx="0"
-                            cy="0"
-                            r="13"
-                            fill={item.visual.pinFill}
-                            stroke="#ffffff"
-                            strokeWidth="2.5"
-                          />
-                          <text
-                            x="0"
-                            y="4.5"
-                            textAnchor="middle"
-                            fontSize="12"
-                            fontWeight="900"
-                            fill="#ffffff"
-                          >
-                            {item.car.carNumber}
-                          </text>
-                          <g transform="translate(0, -25)">
-                            <rect
-                              x="-42"
-                              y="-10"
-                              width="84"
-                              height="19"
-                              rx="5"
-                              fill="#ffffff"
-                              stroke={item.visual.pinFill}
-                              strokeWidth="2"
-                            />
-                            <text
-                              x="0"
-                              y="3"
-                              textAnchor="middle"
-                              fontSize="11"
-                              fontWeight="900"
-                              fill="#0f172a"
-                            >
-                              {item.visual.shortLabel}
-                            </text>
-                          </g>
-                        </g>
-                      );
-                    })}
-                  </svg>
-
-                  {/* Googleマップ切替案内ピル */}
-                  <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-                    <span className="px-2.5 py-1 rounded-xl bg-[#0f172a] text-white text-[11px] font-black shadow-xs">
-                      {googleMapAuthFailed
-                        ? "⚠️ APIキー制限を確認してください（レーダー表示中）"
-                        : "📡 隊列レーダー表示中"}
-                    </span>
-                    {canManageMapsKey && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setApiKeyInput(snapshot?.googleMapsApiKey || "");
-                          setIsKeyModalOpen(true);
-                        }}
-                        className="px-2.5 py-1 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-[11px] font-black shadow-xs flex items-center gap-1 cursor-pointer"
-                      >
-                        <KeyRound className="w-3.5 h-3.5" />
-                        <span>Googleマップを有効化</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* マップ下部：選択中の号車ミニ情報オーバーレイ */}
-              {selectedItem && !isInitialLoading && (
-                <div className="absolute bottom-2.5 left-2.5 right-2.5 sm:left-auto sm:w-80 rounded-xl border-2 border-[#0f172a] bg-white text-[#0f172a] px-3 py-2 shadow-md">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-5 h-5 rounded-md text-white text-xs font-black flex items-center justify-center shrink-0 tabular-nums"
-                        style={{ backgroundColor: selectedItem.visual.pinFill }}
-                      >
-                        {selectedItem.car.carNumber}
-                      </span>
-                      <span className="text-xs font-black truncate">
-                        {selectedItem.car.driverName}
-                        {selectedItem.car.isCargo ? " 📦" : ""}
-                      </span>
-                    </div>
-                    <span className="px-2 py-0.5 rounded bg-slate-100 text-[#0f172a] text-[11px] font-black shrink-0">
-                      {selectedItem.visual.shortLabel}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-600">
-                    <span className="truncate">
-                      {selectedItem.live?.status === "arrived"
-                        ? `${activeTargetLabel}に到着済`
-                        : selectedItem.distanceInfo
-                        ? `残り約 ${selectedItem.distanceInfo.roadKm.toFixed(
-                            1
-                          )}km（目安${selectedItem.distanceInfo.etaMin}分）`
-                        : selectedItem.live?.isSharing
-                        ? "現在地を共有中"
-                        : "位置共有はまだ開始されていません"}
-                    </span>
-                    <span className="shrink-0 tabular-nums">
-                      {selectedItem.live
-                        ? `更新: ${selectedItem.agoLabel}`
-                        : "未発信"}
-                    </span>
-                  </div>
+                  {renderRadarSvg()}
                 </div>
               )}
             </div>
+
+            {/* ==================== 1.3 道路ルート距離・所要時間 ＆ 各地点フォーカス帯 ==================== */}
+            {routeAnchorPoints.length > 0 && (
+              <div className="px-3.5 py-2.5 bg-card space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span
+                      className={`px-2 py-0.5 rounded text-[11px] font-black shrink-0 ${
+                        direction === "outbound"
+                          ? "bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30"
+                          : "bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30"
+                      }`}
+                    >
+                      {direction === "outbound" ? "往路ルート" : "復路ルート"}
+                    </span>
+
+                    <span
+                      className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 shrink-0 ${
+                        isRoadGeometryReal
+                          ? "bg-[#eff6ff] text-[#1A73E8] border border-[#bfdbfe]"
+                          : "bg-muted text-muted-foreground border border-border"
+                      }`}
+                    >
+                      <Route className="w-3 h-3" />
+                      <span>
+                        {isLoadingRoadRoute
+                          ? "道路計算中"
+                          : isRoadGeometryReal
+                          ? "道路ルート"
+                          : "直線目安"}
+                      </span>
+                    </span>
+
+                    {hasRouteSummary && (
+                      <span className="text-xs font-black text-foreground tabular-nums">
+                        {routeDistanceLabel} ・ {routeDurationLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  {!isLoadingRoadRoute &&
+                    roadRoute?.source === "straight" &&
+                    resolvedAnchorCoords.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setRoadRouteRetryTick((n) => n + 1)}
+                        className="px-2 py-0.5 rounded-lg border border-border bg-muted hover:bg-muted/80 text-[#1A73E8] text-[11px] font-black inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>道路ルート再取得</span>
+                      </button>
+                    )}
+                </div>
+
+                {renderStopChipsBar()}
+              </div>
+            )}
+
+            {/* ==================== 1.5 選択中の号車サマリー帯（地図の外に分離配置） ==================== */}
+            {selectedItem && !isInitialLoading && (
+              <div className="px-3.5 py-2.5 bg-muted/30">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-6 h-6 rounded-lg text-white text-xs font-black flex items-center justify-center shrink-0 tabular-nums"
+                      style={{ backgroundColor: selectedItem.visual.pinFill }}
+                    >
+                      {selectedItem.car.carNumber}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-black text-foreground truncate">
+                          {selectedItem.car.driverName}
+                          {selectedItem.car.isCargo ? " 📦" : ""}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-black shrink-0 ${selectedItem.visual.badgeBgClass} ${selectedItem.visual.badgeTextClass}`}
+                        >
+                          {selectedItem.visual.shortLabel}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-bold text-muted-foreground truncate">
+                        {selectedItem.live?.status === "arrived"
+                          ? `${activeTargetLabel || "目的地"}に到着済`
+                          : selectedItem.distanceInfo
+                          ? `目的地まで残り約 ${selectedItem.distanceInfo.roadKm.toFixed(
+                              1
+                            )}km（目安${selectedItem.distanceInfo.etaMin}分）`
+                          : selectedItem.live?.isSharing
+                          ? "現在地を共有中"
+                          : "位置共有はまだ開始されていません"}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold text-muted-foreground shrink-0 tabular-nums">
+                    {selectedItem.live
+                      ? `更新: ${selectedItem.agoLabel}`
+                      : "未発信"}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* ==================== 2. 自分の号車：位置発信スイッチ ＆ ワンタップ状況スタンプ ==================== */}
             <div className="p-3.5 bg-muted/40 space-y-3">
@@ -2752,12 +3429,186 @@ export function CarpoolConvoyLiveMap({
         )}
       </section>
 
-      {/* ==================== 管理者向け：Google Maps APIキー設定モーダル（Portal + z-[9999]） ==================== */}
+      {/* ==================== 全画面隊列マップモーダル（Portal + z-[9990]・同一Map再課金なし） ==================== */}
+      {isExpanded &&
+        isFullscreen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={fullscreenDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="隊列マップ全画面表示"
+            className="fixed inset-0 z-[9990] h-dvh w-screen flex flex-col bg-card text-foreground overflow-hidden"
+          >
+            {/* 上帯 A-3 ダークキャップ */}
+            <div className="px-3.5 pb-2.5 pt-[max(env(safe-area-inset-top),10px)] bg-[#0f172a] text-slate-50 border-b-[3px] border-teal-500 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 rounded bg-teal-500 text-slate-950 text-[11px] font-black shrink-0">
+                  🗺️ 隊列マップ
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-black shrink-0 ${
+                    direction === "outbound"
+                      ? "bg-slate-800 text-teal-300 border border-slate-700"
+                      : "bg-slate-800 text-amber-300 border border-slate-700"
+                  }`}
+                >
+                  {direction === "outbound" ? "行き便" : "帰り便"}
+                </span>
+                <span className="text-xs font-black text-white truncate tabular-nums">
+                  {hasRouteSummary
+                    ? `${routeDistanceLabel} ・ ${routeDurationLabel}`
+                    : activeTargetLabel || "全画面ビュー"}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {canEditRoute && onOpenRouteEditor && eventId !== "convoy-test" && (
+                  <button
+                    type="button"
+                    onClick={onOpenRouteEditor}
+                    className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-300 border border-slate-700 text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>ルート編集</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreen(false)}
+                  className="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 text-xs font-black flex items-center gap-1 cursor-pointer"
+                >
+                  <Minimize2 className="w-3.5 h-3.5 text-teal-400" />
+                  <span>縮小</span>
+                </button>
+              </div>
+            </div>
+
+            {/* ツールバー ＋ 経由地点フォーカス帯 */}
+            <div className="border-b border-border bg-muted/40 shrink-0">
+              {renderMapToolbar(true)}
+              {routeAnchorPoints.length > 0 && (
+                <div className="px-3 pb-2">{renderStopChipsBar()}</div>
+              )}
+            </div>
+
+            {/* 全画面マップ本体（モバイルの地図パン・ピンチズームを許可） */}
+            <div
+              data-allow-touch-move="true"
+              className="flex-1 min-h-0 relative w-full bg-[#e8ecef] select-none"
+            >
+              {useRealGoogleMap ? (
+                <>
+                  <div ref={fullscreenMapSlotRef} className="w-full h-full" />
+                  {!googleSdkReady && (
+                    <div className="absolute inset-0 bg-muted flex flex-col items-center justify-center gap-2 text-muted-foreground">
+                      <Loader2 className="w-6 h-6 animate-spin text-primary" />
+                      <span className="text-xs font-bold">
+                        Google マップを読み込み中...
+                      </span>
+                    </div>
+                  )}
+                  {renderRoadStatusFloatingBadge()}
+                </>
+              ) : (
+                <div className="w-full h-full relative bg-[#eef2f6]">
+                  {renderRadarSvg()}
+                </div>
+              )}
+            </div>
+
+            {/* 下部コンパクトフッター：号車フォーカス切替 ＋ 選択号車ステータス ＋ 音声ナビ */}
+            <div className="px-3 pt-2 pb-[max(env(safe-area-inset-bottom),12px)] border-t border-border bg-card space-y-2 shrink-0">
+              {enrichedCars.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {enrichedCars.map((item) => {
+                    const isSelected = item.car.carNumber === selectedCarNumber;
+                    return (
+                      <button
+                        key={`fs-car-${item.car.carpoolId}`}
+                        type="button"
+                        onClick={() => handleSelectCarAndFocus(item.car.carNumber)}
+                        className={`px-2.5 py-1 rounded-xl border text-[11px] font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
+                          isSelected
+                            ? "bg-[#0f172a] text-white border-[#0f172a]"
+                            : "bg-muted/60 text-foreground border-border hover:bg-muted"
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: item.visual.pinFill }}
+                        />
+                        <span className="tabular-nums">
+                          {item.car.carNumber}号車
+                        </span>
+                        {item.car.isCargo && <span>📦</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                {selectedItem ? (
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="w-5 h-5 rounded-md text-white text-[11px] font-black flex items-center justify-center shrink-0 tabular-nums"
+                        style={{ backgroundColor: selectedItem.visual.pinFill }}
+                      >
+                        {selectedItem.car.carNumber}
+                      </span>
+                      <span className="text-xs font-black text-foreground truncate">
+                        {selectedItem.car.driverName}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${selectedItem.visual.badgeBgClass} ${selectedItem.visual.badgeTextClass}`}
+                      >
+                        {selectedItem.visual.shortLabel}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-muted-foreground truncate mt-0.5">
+                      {selectedItem.live?.status === "arrived"
+                        ? `${activeTargetLabel || "目的地"}に到着済`
+                        : selectedItem.distanceInfo
+                        ? `残り約 ${selectedItem.distanceInfo.roadKm.toFixed(
+                            1
+                          )}km（目安${selectedItem.distanceInfo.etaMin}分）`
+                        : selectedItem.live?.isSharing
+                        ? `共有中（${selectedItem.agoLabel}）`
+                        : "位置共有未開始"}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-xs font-bold text-muted-foreground">
+                    {activeTargetLabel || "目的地未設定"}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!activeTargetLabel}
+                  onClick={handleOpenExternalNavigation}
+                  className="h-9 px-3.5 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-black flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  <span>音声ナビ</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* ==================== 管理者向け：Google Maps APIキー設定モーダル（Portal + z-[10020]） ==================== */}
       {isKeyModalOpen &&
         typeof document !== "undefined" &&
         createPortal(
           <div
-            className="fixed inset-0 z-[9999] bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
+            className="fixed inset-0 z-[10020] bg-black/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
             onClick={() => setIsKeyModalOpen(false)}
           >
             <div

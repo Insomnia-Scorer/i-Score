@@ -22,6 +22,18 @@ import {
   extractDirectionsTargetFromUrl,
   extractLatLngFromGoogleMapsUrl,
 } from "@/lib/google-maps";
+import {
+  buildOsrmCoordinatesPath,
+  buildStraightFallbackRoute,
+  buildValhallaRouteRequestBody,
+  deduplicateAdjacentPoints,
+  haversineMeters,
+  normalizeRouteWaypointsKey,
+  parseOsrmRouteResponse,
+  parsePointsQueryParam,
+  parseValhallaRouteResponse,
+  type RoadRouteGeometryResult,
+} from "@/lib/liff/carpool-route-geometry";
 import type { WorkerEnv } from "@/types/api";
 import type {
   ConvoyDirection,
@@ -1360,6 +1372,226 @@ liffCarpoolConvoyRouter.put("/maps-key", async (c) => {
     console.error("[PUT /api/liff/carpool-convoy/maps-key] Error:", error);
     return c.json(
       { success: false, error: "APIキーの保存に失敗しました" },
+      500
+    );
+  }
+});
+
+const ROUTE_GEOMETRY_CACHE_ORIGIN =
+  "https://route-geometry-cache.iscorecloud.internal";
+const ROUTE_GEOMETRY_UPSTREAM_TIMEOUT_MS = 4500;
+const ROUTE_GEOMETRY_MAX_SPAN_METERS = 2_500_000;
+const ROUTE_GEOMETRY_USER_AGENT =
+  "iScoreCloud-CarpoolConvoy/1.0 (+https://iscorecloud.com)";
+
+function getRouteGeometryEdgeCache(): Cache | null {
+  try {
+    if (typeof caches === "undefined") return null;
+    const storage = caches as CacheStorage & { readonly default?: Cache };
+    return storage.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = ROUTE_GEOMETRY_UPSTREAM_TIMEOUT_MS
+): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * GET /api/liff/carpool-convoy/route-geometry
+ * 経由地・出発地・目的地を結ぶ道路沿いポリライン（OSRM ➔ Valhalla フォールバック、Edge Cache 24h）を返す
+ */
+liffCarpoolConvoyRouter.get("/route-geometry", async (c) => {
+  try {
+    const teamId = (c.req.query("teamId") || "").trim();
+    if (!teamId) {
+      return c.json({ success: false, error: "teamId が必要です" }, 400);
+    }
+
+    if (teamId !== "demo-team") {
+      await ensureAllSchemasOnce(c.env.DB);
+      const access = await resolveCallerTeamAccess(c);
+      if (!access.canAccessTeam(teamId)) {
+        return c.json(
+          {
+            success: false,
+            error: "このチームへのアクセス権限がありません",
+            isForbidden: true,
+          },
+          403
+        );
+      }
+    }
+
+    const parsedPoints = parsePointsQueryParam(c.req.query("points"));
+    if (!parsedPoints) {
+      return c.json(
+        { success: false, error: "points パラメータが不正です" },
+        400
+      );
+    }
+
+    const deduped = deduplicateAdjacentPoints(parsedPoints, 15);
+    if (deduped.length < 2) {
+      c.header("Cache-Control", "no-store");
+      return c.json({
+        success: true,
+        cached: false,
+        route: {
+          path: parsedPoints,
+          distanceMeters: 0,
+          durationSeconds: 0,
+          legs: [],
+          source: "straight" as const,
+        },
+      });
+    }
+
+    let totalSpanMeters = 0;
+    for (let i = 1; i < deduped.length; i++) {
+      totalSpanMeters += haversineMeters(deduped[i - 1], deduped[i]);
+    }
+    if (totalSpanMeters > ROUTE_GEOMETRY_MAX_SPAN_METERS) {
+      c.header("Cache-Control", "no-store");
+      return c.json({
+        success: true,
+        cached: false,
+        route: buildStraightFallbackRoute(deduped),
+      });
+    }
+
+    const routeKey = normalizeRouteWaypointsKey(deduped);
+    const edgeCache = getRouteGeometryEdgeCache();
+    const cacheReq = edgeCache
+      ? new Request(
+          `${ROUTE_GEOMETRY_CACHE_ORIGIN}/v1/driving/${encodeURIComponent(
+            routeKey
+          )}`,
+          { method: "GET" }
+        )
+      : null;
+
+    if (edgeCache && cacheReq) {
+      try {
+        const hit = await edgeCache.match(cacheReq);
+        if (hit) {
+          const cachedPayload = (await hit.json()) as {
+            route?: RoadRouteGeometryResult;
+          };
+          if (
+            cachedPayload?.route &&
+            Array.isArray(cachedPayload.route.path) &&
+            cachedPayload.route.path.length >= 2 &&
+            cachedPayload.route.source !== "straight"
+          ) {
+            c.header("Cache-Control", "private, max-age=3600");
+            return c.json({
+              success: true,
+              cached: true,
+              route: cachedPayload.route,
+            });
+          }
+        }
+      } catch {
+        // Edge Cache 読み取り失敗時は上流取得へフォールバック
+      }
+    }
+
+    let resolvedRoute: RoadRouteGeometryResult | null = null;
+
+    // 1. Primary: OSRM Public Driving API
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${buildOsrmCoordinatesPath(
+      deduped
+    )}?overview=full&geometries=polyline&steps=false&alternatives=false`;
+    const osrmRaw = await fetchJsonWithTimeout(osrmUrl, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
+      },
+    });
+    const parsedOsrm = parseOsrmRouteResponse(osrmRaw);
+    if (parsedOsrm) {
+      resolvedRoute = { ...parsedOsrm, source: "osrm" };
+    }
+
+    // 2. Fallback: OSM.de Valhalla Routing API
+    if (!resolvedRoute) {
+      const valhallaRaw = await fetchJsonWithTimeout(
+        "https://valhalla1.openstreetmap.de/route",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "User-Agent": ROUTE_GEOMETRY_USER_AGENT,
+          },
+          body: JSON.stringify(buildValhallaRouteRequestBody(deduped)),
+        }
+      );
+      const parsedValhalla = parseValhallaRouteResponse(valhallaRaw);
+      if (parsedValhalla) {
+        resolvedRoute = { ...parsedValhalla, source: "valhalla" };
+      }
+    }
+
+    if (resolvedRoute) {
+      if (edgeCache && cacheReq) {
+        const cacheResp = new Response(
+          JSON.stringify({ route: resolvedRoute }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=86400",
+            },
+          }
+        );
+        const putPromise = edgeCache.put(cacheReq, cacheResp).catch(() => {});
+        try {
+          c.executionCtx.waitUntil(putPromise);
+        } catch {
+          // テスト環境等で ExecutionContext が存在しない場合は非同期無視
+        }
+      }
+
+      c.header("Cache-Control", "private, max-age=3600");
+      return c.json({
+        success: true,
+        cached: false,
+        route: resolvedRoute,
+      });
+    }
+
+    // 上流タイムアウト・障害時は Edge Cache に残さず直線フォールバックを返す
+    c.header("Cache-Control", "no-store");
+    return c.json({
+      success: true,
+      cached: false,
+      route: buildStraightFallbackRoute(deduped),
+    });
+  } catch (error) {
+    console.error("[GET /api/liff/carpool-convoy/route-geometry] Error:", error);
+    return c.json(
+      { success: false, error: "道路ルートの取得に失敗しました" },
       500
     );
   }
