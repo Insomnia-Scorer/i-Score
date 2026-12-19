@@ -2631,7 +2631,7 @@ export default function LiffScorebookImportPage() {
               ? 3200
               : 2400;
           await new Promise((r) => setTimeout(r, waitMs));
-          // リトライ時はクライアント側の短期スキップ記憶を解除し、回復済みの主力モデル（gemini-4-hydrogen 等）から再試行させる
+          // リトライ時はクライアント側の短期スキップ記憶を解除し、回復済みの主力モデル（gemini-helium / gemini-4-hydrogen 等）から再試行させる
           return await requestSingleChunk(
             isTop,
             structure,

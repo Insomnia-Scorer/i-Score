@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { organizations, teams, venues } from "@/db/schema";
+import { isGemini4GenerationModel } from "@/lib/gemini-models";
 import { resolveCallerTeamAccess } from "@/lib/team-access";
 import { buildTeamTenantWhere } from "@/lib/tenant-scope";
 import type { WorkerEnv } from "@/types/api";
@@ -166,9 +167,9 @@ interface WebModelAttemptSpec {
 /**
  * マルチプール・クォータ分散フェイルオーバー構成:
  * - 無償枠（Free Tier）で Google Search グラウンディングが利用可能な `gemini-2.5` 系を Web 検索前半スロットに配置し、
- *   有料枠（Paid Tier）利用時や 2.5 系 429 到達時の後続枠に `gemini-4-hydrogen` / `gemini-3` 系を配置する
+ *   有料枠（Paid Tier）利用時や 2.5 系 429 到達時の後続枠に `gemini-helium` / `gemini-4-hydrogen` / `gemini-3` 系を配置する
  * - Google Search ツール枠が日次上限（または Free Tier 非対象）に達した後半スロットでは、
- *   無償枠対応の最新 `gemini-4-hydrogen` を筆頭に Wikipedia＋国土地理院＋日本郵便データ照合付きの構造化推論を行う
+ *   無償枠対応の最新 `gemini-helium` → `gemini-4-hydrogen` を筆頭に Wikipedia＋国土地理院＋日本郵便データ照合付きの構造化推論を行う
  */
 const WEB_SEARCH_MODEL_ATTEMPTS: ReadonlyArray<WebModelAttemptSpec> = [
   {
@@ -190,6 +191,12 @@ const WEB_SEARCH_MODEL_ATTEMPTS: ReadonlyArray<WebModelAttemptSpec> = [
     timeoutMs: 18_000,
   },
   {
+    model: "gemini-helium",
+    useGoogleSearch: true,
+    thinkingMode: { type: "level", level: "MEDIUM" },
+    timeoutMs: 18_000,
+  },
+  {
     model: "gemini-4-hydrogen",
     useGoogleSearch: true,
     thinkingMode: { type: "level", level: "MEDIUM" },
@@ -202,6 +209,12 @@ const WEB_SEARCH_MODEL_ATTEMPTS: ReadonlyArray<WebModelAttemptSpec> = [
     timeoutMs: 18_000,
   },
   // Google Search Grounding ツール枠が上限に達した場合の超高速マルチモデル安全網（Wikipedia＋国土地理院＋日本郵便照合付き）
+  {
+    model: "gemini-helium",
+    useGoogleSearch: false,
+    thinkingMode: { type: "level", level: "MEDIUM" },
+    timeoutMs: 15_000,
+  },
   {
     model: "gemini-4-hydrogen",
     useGoogleSearch: false,
@@ -1406,7 +1419,7 @@ liffGroundsAiRouter.post("/", async (c) => {
       spec: WebModelAttemptSpec,
       withThinking: boolean
     ): Record<string, unknown> => {
-      const isGemini4 = spec.model.startsWith("gemini-4");
+      const isGemini4 = isGemini4GenerationModel(spec.model);
       const cfg: Record<string, unknown> = {};
       if (!isGemini4) {
         cfg.temperature = 0.05;

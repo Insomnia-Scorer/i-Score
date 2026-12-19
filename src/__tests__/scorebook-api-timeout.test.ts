@@ -4,6 +4,7 @@ import {
   computeThinkingWatchdogPlan,
   getGeminiModelConfigs,
 } from "@/api/liff/scorebook";
+import { isGemini4GenerationModel } from "@/lib/gemini-models";
 import {
   isReadOnlyAiMutationUrl,
   isScorebookVisionAiUrl,
@@ -158,20 +159,33 @@ describe("scorebook AI & upload mutation timeout protection", () => {
     expect(pastLimit.expired).toBe(true);
   });
 
-  it("configures gemini-4-hydrogen at MEDIUM for chunk scans and guarantees multi-model failover budget", () => {
+  it("configures gemini-helium as primary and gemini-4-hydrogen as secondary while guaranteeing multi-model failover budget", () => {
     const chunkConfigs = getGeminiModelConfigs("chunk");
-    expect(chunkConfigs[0].model).toBe("gemini-4-hydrogen");
+    expect(chunkConfigs[0].model).toBe("gemini-helium");
     expect(chunkConfigs[0].thinkingMode).toBe("level_medium");
-    // 72秒のチャンク予算内で上位2モデルが両方上限に達しても3モデル目（gemini-3.6-flash等）に20秒以上残ること
+    expect(chunkConfigs[1].model).toBe("gemini-4-hydrogen");
+    expect(chunkConfigs[1].thinkingMode).toBe("level_medium");
+    // 72秒のチャンク予算内で上位2モデルが両方上限に達しても3モデル目（gemini-3.8-flash等）に20秒以上残ること
     expect(
       chunkConfigs[0].firstTextTimeoutMs + chunkConfigs[1].firstTextTimeoutMs
     ).toBeLessThanOrEqual(50_000);
 
     const structConfigs = getGeminiModelConfigs("structure");
-    expect(structConfigs[0].model).toBe("gemini-4-hydrogen");
+    expect(structConfigs[0].model).toBe("gemini-helium");
     expect(structConfigs[0].thinkingMode).toBe("level_high");
+    expect(structConfigs[1].model).toBe("gemini-4-hydrogen");
+    expect(structConfigs[1].thinkingMode).toBe("level_high");
     expect(
       structConfigs[0].firstTextTimeoutMs + structConfigs[1].firstTextTimeoutMs
     ).toBeLessThanOrEqual(62_000);
+  });
+
+  it("classifies gemini-helium and gemini-4-* as Gemini 4 generation models", () => {
+    expect(isGemini4GenerationModel("gemini-helium")).toBe(true);
+    expect(isGemini4GenerationModel("gemini-4-hydrogen")).toBe(true);
+    expect(isGemini4GenerationModel("gemini-4-neon")).toBe(true);
+    expect(isGemini4GenerationModel("gemini-3.8-flash")).toBe(false);
+    expect(isGemini4GenerationModel("gemini-2.5-flash")).toBe(false);
+    expect(isGemini4GenerationModel("gemini-flash-lite-latest")).toBe(false);
   });
 });

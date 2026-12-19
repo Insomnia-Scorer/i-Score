@@ -8,6 +8,7 @@ import {
   relatedTeams,
   teams,
 } from "@/db/schema";
+import { isGemini4GenerationModel } from "@/lib/gemini-models";
 import {
   parseOrganizationProfileDetails,
   resolveTeamCategoryOption,
@@ -289,6 +290,12 @@ const WEB_SEARCH_MODEL_ATTEMPTS: ReadonlyArray<WebModelAttemptSpec> = [
     timeoutMs: 20_000,
   },
   {
+    model: "gemini-helium",
+    useGoogleSearch: true,
+    thinkingMode: { type: "level", level: "MEDIUM" },
+    timeoutMs: 20_000,
+  },
+  {
     model: "gemini-4-hydrogen",
     useGoogleSearch: true,
     thinkingMode: { type: "level", level: "MEDIUM" },
@@ -301,6 +308,12 @@ const WEB_SEARCH_MODEL_ATTEMPTS: ReadonlyArray<WebModelAttemptSpec> = [
     timeoutMs: 20_000,
   },
   // Google Search クォータ上限到達時の構造化推論フォールバック帯
+  {
+    model: "gemini-helium",
+    useGoogleSearch: false,
+    thinkingMode: { type: "level", level: "MEDIUM" },
+    timeoutMs: 16_000,
+  },
   {
     model: "gemini-4-hydrogen",
     useGoogleSearch: false,
@@ -1559,7 +1572,7 @@ async function executeGeminiJsonPrompt(params: {
     spec: WebModelAttemptSpec,
     withThinking: boolean
   ): Record<string, unknown> => {
-    const isGemini4 = spec.model.startsWith("gemini-4");
+    const isGemini4 = isGemini4GenerationModel(spec.model);
     const cfg: Record<string, unknown> = {
       // 50〜60チームの一括JSON出力でも途中でトークン上限切れしないよう 8192 トークンを確保
       maxOutputTokens: 8192,

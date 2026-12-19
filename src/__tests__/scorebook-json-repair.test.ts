@@ -93,10 +93,11 @@ describe("repairAndParseGeminiJson — Gemini lightweight model JSON repair & tr
 });
 
 describe("buildOrderedGeminiAttemptConfigs — anti-starvation multi-model failover pool", () => {
-  it("keeps at least 4 candidate models (prioritizing top-tier recoveries) even when upper 5 models are in short 503/RPM cooldown", () => {
+  it("keeps at least 4 candidate models (prioritizing top-tier recoveries) even when upper 6 models are in short 503/RPM cooldown", () => {
     const now = 1_000_000;
     const raw = getGeminiModelConfigs("chunk");
     const cooldowns = new Map<string, ModelCooldownRecord>([
+      ["gemini-helium", { until: now + 9_500, status: 429, daily: false }],
       ["gemini-4-hydrogen", { until: now + 9_000, status: 429, daily: false }],
       ["gemini-3.8-flash", { until: now + 10_000, status: 503 }],
       ["gemini-3.6-flash", { until: now + 11_000, status: 503 }],
@@ -108,22 +109,23 @@ describe("buildOrderedGeminiAttemptConfigs — anti-starvation multi-model failo
     const ordered = buildOrderedGeminiAttemptConfigs(
       raw,
       cooldowns,
-      ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"],
       now
     );
 
     expect(ordered.length).toBeGreaterThanOrEqual(4);
     expect(ordered[0].model).toBe("gemini-flash-lite-latest");
-    // 復帰バケット内で上位モデル（gemini-4-hydrogen / gemini-3.8-flash）が下位 lite より優先して補填されること
+    // 復帰バケット内で上位モデル（gemini-helium / gemini-4-hydrogen）が下位 lite より優先して補填されること
     const followUpModels = ordered.slice(1).map((c) => c.model);
+    expect(followUpModels).toContain("gemini-helium");
     expect(followUpModels).toContain("gemini-4-hydrogen");
-    expect(followUpModels).toContain("gemini-3.8-flash");
   });
 
   it("excludes 404 models and places daily-exhausted (PerDay) models behind short-term cooling models", () => {
     const now = 1_000_000;
     const raw = getGeminiModelConfigs("chunk");
     const cooldowns = new Map<string, ModelCooldownRecord>([
+      ["gemini-helium", { until: now + 180_000, status: 429, daily: true }],
       ["gemini-4-hydrogen", { until: now + 180_000, status: 429, daily: true }],
       ["gemini-3.8-flash", { until: now + 10_000, status: 503 }],
       ["gemini-3.6-flash", { until: now + 3_600_000, status: 404 }],
@@ -135,6 +137,7 @@ describe("buildOrderedGeminiAttemptConfigs — anti-starvation multi-model failo
     const ordered = buildOrderedGeminiAttemptConfigs(raw, cooldowns, [], now);
     const models = ordered.map((c) => c.model);
     expect(models).not.toContain("gemini-3.6-flash");
+    expect(models).not.toContain("gemini-helium");
     expect(models).not.toContain("gemini-4-hydrogen");
     expect(models[0]).toBe("gemini-3.8-flash");
   });

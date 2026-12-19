@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { drizzle } from "drizzle-orm/d1";
 import { eq, asc } from "drizzle-orm";
 import { MatchService } from "@/services/match.service";
+import { isGemini4GenerationModel } from "@/lib/gemini-models";
 import * as schema from "@/db/schema";
 import type { WorkerEnv, AtBatEvent, ValidationMessage } from "@/types/api";
 
@@ -285,8 +286,9 @@ ${legendPromptAdd}${playerRosterPrompt}${lineupPrompt}${opponentLineupPrompt}${t
 }
 注意: \`f\` と \`t\` は "1B", "2B", "3B", "HP" のいずれかを使用してください。`;
 
-    // F. Gemini API の呼び出し (Gemini 4 Hydrogen ＋ Gemini 3 マルチモデル・フェイルオーバー対応)
+    // F. Gemini API の呼び出し (Gemini Helium ＋ Gemini 4 Hydrogen ＋ Gemini 3 マルチモデル・フェイルオーバー対応)
     const candidateModels = [
+      "gemini-helium",
       "gemini-4-hydrogen",
       "gemini-3.8-flash",
       "gemini-3.6-flash",
@@ -296,7 +298,7 @@ ${legendPromptAdd}${playerRosterPrompt}${lineupPrompt}${opponentLineupPrompt}${t
     let geminiRes: Response | null = null;
     for (const modelName of candidateModels) {
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-      const isGemini4 = modelName.startsWith("gemini-4");
+      const isGemini4 = isGemini4GenerationModel(modelName);
       const generationConfig: Record<string, unknown> = isGemini4
         ? {
             responseMimeType: "application/json",

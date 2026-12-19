@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { eq, and, asc, desc, inArray } from "drizzle-orm";
 import * as schema from "@/db/schema";
 import { ensureMatchLineupColumns, ensurePlayerProfileColumns } from "@/lib/db-helper";
+import { isGemini4GenerationModel } from "@/lib/gemini-models";
 import { resolveCallerTeamAccess } from "@/lib/team-access";
 import { buildTeamTenantWhere } from "@/lib/tenant-scope";
 import {
@@ -427,7 +428,7 @@ export interface GeminiModelAttemptConfig {
 }
 
 function isGemini4Model(modelName: string): boolean {
-  return modelName.startsWith("gemini-4");
+  return isGemini4GenerationModel(modelName);
 }
 
 export interface ModelCooldownRecord {
@@ -884,9 +885,9 @@ export function computeThinkingWatchdogPlan(
 }
 
 /**
- * Gemini 4 Hydrogen ＋ Gemini 3 マルチプール・フェイルオーバールーティング:
- * - 無償枠（Free Tier）対応の最新主力モデル `gemini-4-hydrogen` を最優先（1番手）に配置し、
- *   単一モデルのRPM/RPD上限（429）や思考タイムアウト到達時は即座に `gemini-3.8-flash` 以降の独立クォータ枠へ0ms自動切替する
+ * Gemini Helium ＋ Gemini 4 Hydrogen ＋ Gemini 3 マルチプール・フェイルオーバールーティング:
+ * - 無償枠（Free Tier）対応の最新主力モデル `gemini-helium` を最優先（1番手）、直系の `gemini-4-hydrogen` を2番手に配置し、
+ *   単一モデルのRPM/RPD上限（429）や思考タイムアウト到達時は即座に `gemini-4-hydrogen` ➔ `gemini-3.8-flash` 以降の独立クォータ枠へ0ms自動切替する
  * - 廃止・無料枠ゼロ・404のモデル（旧2.5系 / 3.5-flash / gemini-flash-latest / gemini-3.8-flash-lite）を完全排除
  * - 全体骨格・ピンポイント再検算（`structure`）は `HIGH`、既に打順・列が確定済みの1イニング拡大解析（`chunk`）は長考ループを防ぎ高速・高精度を両立する `MEDIUM` とし、
  *   1リクエスト予算（72〜76秒）内で最低3モデルの自動フェイルオーバーが必ず完走する上限秒数に設計する
@@ -897,11 +898,18 @@ export function getGeminiModelConfigs(
   const isDeepChunk = mode === "chunk";
   return [
     {
-      model: "gemini-4-hydrogen",
-      firstResponseTimeoutMs: isDeepChunk ? 16_000 : 22_000,
-      firstTextTimeoutMs: isDeepChunk ? 25_000 : 32_000,
+      model: "gemini-helium",
+      firstResponseTimeoutMs: isDeepChunk ? 16_000 : 21_000,
+      firstTextTimeoutMs: isDeepChunk ? 24_000 : 30_000,
       thinkingMode: isDeepChunk ? "level_medium" : "level_high",
       backoffBeforeMs: 0,
+    },
+    {
+      model: "gemini-4-hydrogen",
+      firstResponseTimeoutMs: isDeepChunk ? 16_000 : 21_000,
+      firstTextTimeoutMs: isDeepChunk ? 25_000 : 31_000,
+      thinkingMode: isDeepChunk ? "level_medium" : "level_high",
+      backoffBeforeMs: 100,
     },
     {
       model: "gemini-3.8-flash",
@@ -5476,7 +5484,7 @@ ${specLines.join("\n")}
       return null;
     };
 
-    // 1〜6マスの超拡大精密検証のため "structure" モード（gemini-4-hydrogen thinkingLevel: HIGH）で高精度推論する
+    // 1〜6マスの超拡大精密検証のため "structure" モード（gemini-helium / gemini-4-hydrogen thinkingLevel: HIGH）で高精度推論する
     const rawResp =
       await callGeminiStructuredJson<RawReconcileFlaggedResponse>(
         apiKey,
@@ -7960,14 +7968,16 @@ async function callGeminiStructuredJson<T>(
             hasIncludeThoughtsIssue &&
             !hasThinkingLevelIssue
           ) {
-            // Gemini 4 系では thinkingBudget 指定が 400 エラーになるため、thinkingLevel のみ保持する
+            // Gemini 4 世代系では thinkingBudget 指定が 400 エラーになるため、thinkingLevel のみ保持する
             fallbackGenConfig.thinkingConfig = {
               thinkingLevel:
                 cfg.thinkingMode === "level_low"
                   ? "LOW"
                   : cfg.thinkingMode === "level_medium"
                     ? "MEDIUM"
-                    : "HIGH",
+                    : cfg.thinkingMode === "level_xhigh"
+                      ? "XHIGH"
+                      : "HIGH",
             };
           } else if (
             !gemini4 &&
@@ -8046,7 +8056,7 @@ async function callGeminiStructuredJson<T>(
           const isDailyQuota = /PerDay/i.test(errText);
           const budgetLeftNow = MAX_TOTAL_BUDGET_MS - (Date.now() - overallStart);
 
-          // 主力1番手（gemini-4-hydrogen 等）の一時的な分間RPMバースト（非日次上限・待機6秒以下・残り予算42秒以上）は、
+          // 主力1番手（gemini-helium / gemini-4-hydrogen 等）の一時的な分間RPMバースト（非日次上限・待機6秒以下・残り予算42秒以上）は、
           // 即座に下位 flash-lite 系へ転落させず 2.1秒だけ待って主力モデルを1回再試行し、読取精度の劣化を防ぐ
           if (
             attemptIdx === 0 &&
@@ -8284,7 +8294,7 @@ async function callGeminiStructuredJson<T>(
       if (controller.signal.aborted) {
         timeoutCount += 1;
         // 個別モデル側の応答遅延・思考上限超過で中断した場合は16秒クールダウンに入れ、
-        // 直後の再試行や並行イニング解析を0msで健全な次順位モデル（gemini-3.8-flash等）へ逃がす
+        // 直後の再試行や並行イニング解析を0msで健全な次順位モデル（gemini-4-hydrogen / gemini-3.8-flash等）へ逃がす
         if (!hitTotalBudgetCap) {
           recordCooledOut(cfg.model);
           MODEL_COOLDOWN_UNTIL.set(cfg.model, {
